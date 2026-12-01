@@ -40,7 +40,10 @@ use cam_ingest_api::{clip_r2_key, raw_r2_prefix, ApiError, Caller, Op, Reply};
 use cam_sd::jst_iso;
 use camera::Camera;
 use uuid::Uuid;
-use worker::{console_error, event, Context, Env, Headers, Method, Range, Request, Response, Result, ScheduleContext, ScheduledEvent};
+use wasm_bindgen::JsValue;
+use worker::{
+    console_error, event, Context, Env, Headers, Method, Range, Request, Response, Result, ScheduleContext, ScheduledEvent, SecretStore,
+};
 
 /// 暗号化の鍵 (Secrets Store。auth-worker・alc-lineworks と同じ secret)
 const SSO_ENCRYPTION_KEY_BINDING: &str = "SSO_ENCRYPTION_KEY";
@@ -53,16 +56,44 @@ fn fail(e: &ApiError) -> Result<Response> {
     json(e.status, &e.body())
 }
 
-/// Secrets Store の鍵。取れなければ 500
+/// Secrets Store の鍵。取れなければ 500。
+///
+/// `env.secret_store()` は使わない: 本番の新しい版では binding の constructor 名が `"ServiceStub"` になり、
+/// workers-rs 0.8.7 の `get_binding` の `"Fetcher"` 検査で Err になる。以前はそれを握りつぶして「値が無い」に見え、
+/// `GET /cameras/mine` と自動の切り出しが全部失敗した (Refs ippoan/alc-cam#33)。ippoan/alc-auth-worker#12 の
+/// `internal_secret` と同じく、env から binding を直接取り出し、文字列でも `.get()` を持つものでも受ける。
+/// ログは種類の語と constructor 名だけ (値・長さ・先頭・hash は出さない)
 async fn sso_key(env: &Env) -> std::result::Result<String, ApiError> {
-    let value = match env.secret_store(SSO_ENCRYPTION_KEY_BINDING) {
-        Ok(store) => store.get().await.ok().flatten(),
-        Err(_) => None,
+    let missing = || ApiError::new(500, "暗号化の鍵がありません");
+    let raw = match js_sys::Reflect::get(env.as_ref(), &JsValue::from_str(SSO_ENCRYPTION_KEY_BINDING)) {
+        Ok(v) => v,
+        Err(_) => {
+            console_error!("alc-cam: secret binding: reflect failed");
+            return Err(missing());
+        }
     };
-    value.ok_or_else(|| {
-        console_error!("alc-cam: no {SSO_ENCRYPTION_KEY_BINDING} value");
-        ApiError::new(500, "暗号化の鍵がありません")
-    })
+    if raw.is_undefined() || raw.is_null() {
+        console_error!("alc-cam: secret binding: undefined");
+        return Err(missing());
+    }
+    if let Some(s) = raw.as_string() {
+        return cam_ingest_api::secret_value(Some(s)).map_err(|kind| {
+            console_error!("alc-cam: secret get: {kind} (string form)");
+            missing()
+        });
+    }
+    // 失敗のログにだけ添える (成功のたびには出さない)
+    let ctor = || js_sys::Object::from(raw.clone()).constructor().name();
+    match SecretStore::from(raw.clone()).get().await {
+        Ok(v) => cam_ingest_api::secret_value(v).map_err(|kind| {
+            console_error!("alc-cam: secret get: {kind} (ctor={})", ctor());
+            missing()
+        }),
+        Err(e) => {
+            console_error!("alc-cam: secret get: {e} (ctor={})", ctor());
+            Err(missing())
+        }
+    }
 }
 
 #[event(fetch)]

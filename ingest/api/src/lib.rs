@@ -659,6 +659,16 @@ pub fn sd_root(listing_xml: &str) -> Option<String> {
     dirs.next().is_none().then_some(root)
 }
 
+/// Secrets Store の鍵の実値の判定 (worker の `sso_key` が文字列の形と `.get()` の結果の両方に使う)。
+/// 無ければ `Err("none")`、空なら `Err("empty")` (ログの種類の語。値・長さは出さない)
+pub fn secret_value(v: Option<String>) -> Result<String, &'static str> {
+    match v {
+        None => Err("none"),
+        Some(s) if s.is_empty() => Err("empty"),
+        Some(s) => Ok(s),
+    }
+}
+
 fn camera_json(c: &CameraRow) -> Value {
     json!({
         "id": c.id,
@@ -1972,5 +1982,12 @@ mod tests {
         assert!(!truncated(1000, 2000, 1000, 2100));
         assert!(truncated(1000, 2000, 1001, 2000));
         assert!(truncated(1000, 2000, 900, 1999));
+    }
+
+    #[test]
+    fn secret_value_kinds() {
+        assert_eq!(secret_value(None), Err("none"));
+        assert_eq!(secret_value(Some(String::new())), Err("empty"));
+        assert_eq!(secret_value(Some("k".into())), Ok("k".into()));
     }
 }
