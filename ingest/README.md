@@ -31,7 +31,10 @@ GET   /api/cam-clips/device-key-status?days=7   管理者だけ (運行管理者
                                                timecard は hub_measurements の内数 (via_key + hub_id の中の打刻)。measurements は重複落としをせず数える (アルコール完了 + 血圧)。
                                                unattributed = 端末 ID の無い測定 (管理者ログイン・無認証の経路)。軸ごとに読んで is_dev を返す (unattributed は合算)
 POST  /api/cam-clips/clips                   {"camera_id": "...", "from": "2026-10-23T12:58:00+09:00", "to": "2026-10-23T12:59:30+09:00"}
-POST  /api/cam-clips/auto-run                 {} か {"camera_id": "..."} → 200 {"cameras": [...]} (cron と同じ自動切り出しを呼び手のテナントだけで今すぐ回す。camera_id で 1 台に絞れる。dev token では 403)
+POST  /api/cam-clips/auto-run                 {} か {"camera_id": "...", "date": "YYYY-MM-DD"} (どちらも省略可) → 200 {"cameras": [...]} (cron と同じ自動切り出しを呼び手のテナントだけで今すぐ回す。camera_id で 1 台に絞れる。dev token では 403)
+                                               date (JST の 1 日) があれば直近 24 時間の代わりにその日の [00:00, 翌 00:00) を見る (今日なら今まで)。
+                                               形が違う・未来の日は 400。日付で回したときは rec_scanned_until (走査済み) を変えない。
+                                               上限 (AUTO_CLIP_MAX_GROUPS) を越えた分は deferred に数え、もう一度押すと続きを切る
 → 201 {"clip_id": …, "key": "clips/<tenant>/<camera_id>/20261023T125800_20261023T125930.mp4", "size": …,
        "actual_from": "2026-10-23T12:57:58.257+09:00", "actual_to": "…", "sources": [元ファイル…], "reused": false}
 GET   /api/cam-clips/clips/<tenant>/<camera_id>/20261023T125800_20261023T125930.mp4   (Range 対応 = シークできる。他テナントのキーは 404)
@@ -65,7 +68,7 @@ GET   /api/cam-clips/events?camera_id=<uuid>&date=2026-10-23   (JST の 1 日)
 と `ingest/src/auto.rs` (カメラと R2)。
 
 - テナント (`list_cam_recording_tenant_ids()`) → `rec_ip IS NOT NULL` のカメラの順に巡る
-- 範囲は `[now - 24 時間, now)` (`rec_scanned_until` は使わない。端末の回線断でキューに溜まって遅れて届いた記録も拾うため)。結び付けた端末 (`cam_camera_devices`) の `hub_measurements`
+- 範囲は `[now - 24 時間, now)` (手動の `POST /auto-run` で `date` を渡したときだけその日。`rec_scanned_until` は使わない。端末の回線断でキューに溜まって遅れて届いた記録も拾うため)。結び付けた端末 (`cam_camera_devices`) の `hub_measurements`
   (alcohol / blood_pressure / timecard / license、時刻は `COALESCE(recorded_at, created_at)`) と `vein_enroll_events` を、
   本番の行と開発端末の行 (`app.device_dev='1'` の transaction) の両方から拾う。`cam_clip_events` に在るものは除く (重複はこれで防ぐ)。
   24 時間を超えて届かなかった記録、24 時間を超えて次の回へ回され続けたまとまりは拾わない (SD の上書きと 1 回の一覧の量の上限として受け入れる)

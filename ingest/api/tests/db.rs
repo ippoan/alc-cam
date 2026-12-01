@@ -1374,7 +1374,7 @@ async fn cron_cuts_closed_windows_and_defers_the_rest() {
     let e7 = hub_event(&su, t, "dev-1", "alcohol", Some(T + 600 * S), T + 600 * S, true).await;
 
     let c = AutoCamera { id: cam, scanned_until_ms: Some(T) };
-    let o = run_camera(&mut pg, t, &c, &mut fake, T + 700 * S, 40).await.unwrap();
+    let o = run_camera(&mut pg, t, &c, &mut fake, T + 700 * S, 40, None).await.unwrap();
     assert_eq!((o.events, o.groups, o.ready, o.failed, o.deferred, o.fetched), (7, 5, 3, 0, 2, 2), "{}", o.line());
     // e5 と e6 は窓が重なるので 1 本 ([460, 485]) で、その終わりが 480 を越える → まとめて次の回
     assert_eq!(fake.lists, 1);
@@ -1423,7 +1423,7 @@ async fn cron_cuts_closed_windows_and_defers_the_rest() {
     fake.fetches.clear();
     fake.cuts.clear();
     let c = AutoCamera { id: cam, scanned_until_ms: scanned_until(t, cam).await };
-    let o = run_camera(&mut pg, t, &c, &mut fake, T + 800 * S, 40).await.unwrap();
+    let o = run_camera(&mut pg, t, &c, &mut fake, T + 800 * S, 40, None).await.unwrap();
     assert_eq!((o.events, o.ready, o.deferred), (3, 2, 0), "{}", o.line());
     assert_eq!(fake.fetches, [sd(240, true).name, sd(480, true).name]);
     assert_eq!(scanned_until(t, cam).await, Some(T + 800 * S));
@@ -1433,7 +1433,7 @@ async fn cron_cuts_closed_windows_and_defers_the_rest() {
     // その次の回: 新しいイベントが無い → 一覧を取りに行かずに upper まで
     let lists = fake.lists;
     let c = AutoCamera { id: cam, scanned_until_ms: scanned_until(t, cam).await };
-    let o = run_camera(&mut pg, t, &c, &mut fake, T + 900 * S, 40).await.unwrap();
+    let o = run_camera(&mut pg, t, &c, &mut fake, T + 900 * S, 40, None).await.unwrap();
     assert_eq!((o.events, fake.lists), (0, lists));
     assert_eq!(scanned_until(t, cam).await, Some(T + 900 * S));
 }
@@ -1453,7 +1453,7 @@ async fn cron_failures_are_recorded_and_not_retried() {
     // 12:00:00 の取り寄せが失敗 → そのファイルにかかる 2 本とも failed (取り寄せは 1 回だけ)、12:04:00 の 1 本は切れる
     let mut fake = Fake { files: files.clone(), fail_fetch: vec![sd(0, true).name], ..Default::default() };
     let c = AutoCamera { id: cam, scanned_until_ms: Some(T - 3600 * S) };
-    let o = run_camera(&mut pg, t, &c, &mut fake, T + 700 * S, 40).await.unwrap();
+    let o = run_camera(&mut pg, t, &c, &mut fake, T + 700 * S, 40, None).await.unwrap();
     assert_eq!((o.ready, o.failed, o.fetched), (1, 3, 2), "{}", o.line());
     assert_eq!(fake.fetches, [sd(0, true).name, sd(240, true).name]);
     let clips = clips_of(t, cam).await;
@@ -1465,13 +1465,13 @@ async fn cron_failures_are_recorded_and_not_retried() {
     // failed でもイベントとの対応は残る → 次の回に拾い直さない
     let ev: Vec<Uuid> = clip_events_of(t, cam).await.iter().map(|e| e.0).collect();
     assert_eq!(ev, [e0, e1, e2, e3]);
-    let o = run_camera(&mut pg, t, &AutoCamera { id: cam, scanned_until_ms: Some(T - 3600 * S) }, &mut fake, T + 700 * S, 40).await.unwrap();
+    let o = run_camera(&mut pg, t, &AutoCamera { id: cam, scanned_until_ms: Some(T - 3600 * S) }, &mut fake, T + 700 * S, 40, None).await.unwrap();
     assert_eq!((o.events, o.ready, o.failed), (0, 0, 0));
 
     // 切り出しの失敗も failed
     let cam2 = recording_camera(&mut pg, t, &["prod-1"]).await;
     let mut fake = Fake { files: files.clone(), fail_cut: true, ..Default::default() };
-    let o = run_camera(&mut pg, t, &AutoCamera { id: cam2, scanned_until_ms: Some(T) }, &mut fake, T + 700 * S, 40).await.unwrap();
+    let o = run_camera(&mut pg, t, &AutoCamera { id: cam2, scanned_until_ms: Some(T) }, &mut fake, T + 700 * S, 40, None).await.unwrap();
     // 24 時間前から見るので、録画の前の e0 (録画なしで failed) も入る
     assert_eq!((o.ready, o.failed), (0, 4));
     assert!(clips_of(t, cam2).await.iter().skip(1).all(|c| c.2 == "failed" && c.3.as_deref() == Some("moov が見つかりません")));
@@ -1479,7 +1479,7 @@ async fn cron_failures_are_recorded_and_not_retried() {
     // 一覧が取れない → 何も残さず、走査済みも進めない
     let cam3 = recording_camera(&mut pg, t, &["prod-1"]).await;
     let mut fake = Fake { list_fails: true, ..Default::default() };
-    let o = run_camera(&mut pg, t, &AutoCamera { id: cam3, scanned_until_ms: None }, &mut fake, T + 700 * S, 40).await.unwrap();
+    let o = run_camera(&mut pg, t, &AutoCamera { id: cam3, scanned_until_ms: None }, &mut fake, T + 700 * S, 40, None).await.unwrap();
     assert!(o.listing_failed);
     // 初回は 2 時間前から → 4 本とも次の回
     assert_eq!(o.deferred, 4);
@@ -1489,7 +1489,7 @@ async fn cron_failures_are_recorded_and_not_retried() {
     // 上限: 1 本だけ切って、残りの頭から次の回
     let cam4 = recording_camera(&mut pg, t, &["prod-1"]).await;
     let mut fake = Fake { files, ..Default::default() };
-    let o = run_camera(&mut pg, t, &AutoCamera { id: cam4, scanned_until_ms: Some(T) }, &mut fake, T + 700 * S, 2).await.unwrap();
+    let o = run_camera(&mut pg, t, &AutoCamera { id: cam4, scanned_until_ms: Some(T) }, &mut fake, T + 700 * S, 2, None).await.unwrap();
     assert_eq!((o.ready, o.failed, o.deferred), (1, 1, 2));
     assert_eq!(scanned_until(t, cam4).await, Some(T + 140 * S));
 }
@@ -1505,13 +1505,71 @@ async fn cron_picks_events_that_arrived_after_the_scanned_until() {
     pg::set_scanned_until(&mut pg, t, cam, T + 600 * S).await.unwrap();
     let mut fake = Fake { files: vec![sd(0, true), sd(240, true), sd(480, false)], ..Default::default() };
     let c = AutoCamera { id: cam, scanned_until_ms: scanned_until(t, cam).await };
-    let o = run_camera(&mut pg, t, &c, &mut fake, T + 700 * S, 40).await.unwrap();
+    let o = run_camera(&mut pg, t, &c, &mut fake, T + 700 * S, 40, None).await.unwrap();
     assert_eq!((o.events, o.ready, o.failed, o.deferred), (1, 1, 0, 0), "{}", o.line());
     assert_eq!(clips_of(t, cam).await, vec![(90, 110, "ready".into(), None)]);
     assert_eq!(clip_events_of(t, cam).await, vec![(late, false, 90)]);
     // 次の回は拾い直さない
-    let o = run_camera(&mut pg, t, &c, &mut fake, T + 800 * S, 40).await.unwrap();
+    let o = run_camera(&mut pg, t, &c, &mut fake, T + 800 * S, 40, None).await.unwrap();
     assert_eq!((o.events, o.ready), (0, 0));
+}
+
+#[tokio::test]
+async fn auto_run_with_a_date_cuts_that_day_and_leaves_the_scanned_until() {
+    let t = tenant().await;
+    let su = admin().await;
+    let mut pg = rt().await;
+    let cam = recording_camera(&mut pg, t, &["prod-1"]).await;
+    // 2026-10-23 (JST) の 1 日 = [T - 12 時間, T + 12 時間)
+    let day = (T - 12 * 3600 * S, T + 12 * 3600 * S);
+    let prev = hub_event(&su, t, "prod-1", "alcohol", Some(day.0 - 100 * S), day.0 - 100 * S, false).await; // 前の日
+    let e1 = hub_event(&su, t, "prod-1", "alcohol", Some(T + 100 * S), T + 100 * S, false).await;
+    let e2 = vein_event(&su, t, "prod-1", T + 300 * S, false).await;
+    let next = hub_event(&su, t, "prod-1", "alcohol", Some(day.1 + 100 * S), day.1 + 100 * S, false).await; // 次の日
+    pg::set_scanned_until(&mut pg, t, cam, T + 1234).await.unwrap();
+    let files = vec![sd(0, true), sd(240, true), sd(480, false)];
+    let now = T + 3 * 86_400 * S; // 3 日後 (直近 24 時間には入らない)
+
+    // 日付で回す → その日のイベントだけを切る。走査済みは変えない
+    let mut fake = Fake { files: files.clone(), ..Default::default() };
+    let c = AutoCamera { id: cam, scanned_until_ms: scanned_until(t, cam).await };
+    let o = run_camera(&mut pg, t, &c, &mut fake, now, 40, Some(day)).await.unwrap();
+    assert_eq!((o.events, o.groups, o.ready, o.failed, o.deferred), (2, 2, 2, 0, 0), "{}", o.line());
+    assert_eq!(clips_of(t, cam).await, vec![(90, 110, "ready".into(), None), (290, 310, "ready".into(), None)]);
+    let picked: Vec<Uuid> = clip_events_of(t, cam).await.iter().map(|e| e.0).collect();
+    assert_eq!(picked, [e1, e2]);
+    assert!(!picked.contains(&prev) && !picked.contains(&next));
+    assert_eq!(scanned_until(t, cam).await, Some(T + 1234));
+
+    // もう一度押しても切り直さない (cam_clip_events で除く)。走査済みはやはり変えない
+    let o = run_camera(&mut pg, t, &c, &mut fake, now, 40, Some(day)).await.unwrap();
+    assert_eq!((o.events, o.ready), (0, 0));
+    assert_eq!(scanned_until(t, cam).await, Some(T + 1234));
+
+    // 上限を越えた分は次回へ。押し直せば続きが切れる
+    let cam2 = recording_camera(&mut pg, t, &["prod-1"]).await;
+    let mut fake = Fake { files: files.clone(), ..Default::default() };
+    let c2 = AutoCamera { id: cam2, scanned_until_ms: None };
+    let o = run_camera(&mut pg, t, &c2, &mut fake, now, 1, Some(day)).await.unwrap();
+    // 前の日・次の日も範囲外なので 2 本だけ。1 本切って 1 本は次回
+    assert_eq!((o.events, o.ready, o.deferred), (2, 1, 1), "{}", o.line());
+    let o = run_camera(&mut pg, t, &c2, &mut fake, now, 1, Some(day)).await.unwrap();
+    assert_eq!((o.events, o.ready, o.deferred), (1, 1, 0), "{}", o.line());
+    assert_eq!(scanned_until(t, cam2).await, None);
+
+    // 今日の日付は今まで (今より後の発生時刻は見ない)
+    let cam3 = recording_camera(&mut pg, t, &["prod-1"]).await;
+    let mut fake = Fake { files: files.clone(), ..Default::default() };
+    let o = run_camera(&mut pg, t, &AutoCamera { id: cam3, scanned_until_ms: None }, &mut fake, T + 200 * S, 40, Some(day)).await.unwrap();
+    assert_eq!((o.events, o.ready), (1, 1), "{}", o.line());
+    assert_eq!(clip_events_of(t, cam3).await.iter().map(|e| e.0).collect::<Vec<_>>(), [e1]);
+
+    // 日付なし (cron と同じ) は直近 24 時間だけ → 3 日後には何も拾わず、走査済みは upper まで進む
+    let cam4 = recording_camera(&mut pg, t, &["prod-1"]).await;
+    let mut fake = Fake { files, ..Default::default() };
+    let o = run_camera(&mut pg, t, &AutoCamera { id: cam4, scanned_until_ms: None }, &mut fake, now, 40, None).await.unwrap();
+    assert_eq!(o.events, 0);
+    assert_eq!(scanned_until(t, cam4).await, Some(now));
 }
 
 // ---- 機体の鍵の ID への畳み込み (hub_measurements.via_device_id / measurements.device_id) ----
@@ -1644,7 +1702,7 @@ async fn measurement_events_are_picked_and_cut_into_clip_events() {
     // cron の切り出しで cam_clip_events に入る (migration 190 の CHECK が source_table を通す)
     let mut fake = Fake { files: vec![sd(0, true), sd(240, true), sd(480, false)], ..Default::default() };
     let c = AutoCamera { id: cam, scanned_until_ms: Some(T) };
-    let o = run_camera(&mut pg, t, &c, &mut fake, T + 700 * S, 40).await.unwrap();
+    let o = run_camera(&mut pg, t, &c, &mut fake, T + 700 * S, 40, None).await.unwrap();
     assert_eq!((o.events, o.groups, o.ready, o.failed), (3, 1, 1, 0), "{}", o.line());
     let rows: Vec<(String, String, Option<String>, bool)> = su
         .query(

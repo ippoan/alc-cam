@@ -178,9 +178,11 @@ pub enum Op {
     TenkoIdentity {
         session_id: Uuid,
     },
-    /// cron と同じ自動切り出しを呼び手のテナントだけで回す。`camera_id` があればその 1 台だけ
+    /// cron と同じ自動切り出しを呼び手のテナントだけで回す。`camera_id` があればその 1 台だけ。
+    /// `range` (UNIX ms の `[from, to)`、`date` の JST の 1 日) があれば、直近 24 時間の代わりにその範囲を見る
     AutoRun {
         camera_id: Option<Uuid>,
+        range: Option<(i64, i64)>,
     },
 }
 
@@ -278,20 +280,46 @@ struct ClipBody {
 #[derive(Deserialize)]
 struct AutoRunBody {
     camera_id: Option<String>,
+    date: Option<String>,
 }
 
-/// `POST /auto-run`。本文は空か `{"camera_id": "<uuid>"}` (省略・null = テナントの全カメラ)
+const DATE_FORMAT_MESSAGE: &str = "date は 2026-10-23 の形にしてください (JST の 1 日)";
+
+/// `YYYY-MM-DD` (JST の 1 日) → `[その日 00:00 JST, +24 時間)` の UNIX ms
+fn jst_day(d: &str) -> Option<(i64, i64)> {
+    if d.len() != 10 {
+        return None;
+    }
+    let from_ms = parse_time(&format!("{d}T00:00:00"))?;
+    Some((from_ms, from_ms + 86_400_000))
+}
+
+/// `POST /auto-run`。本文は空か `{"camera_id": "<uuid>", "date": "YYYY-MM-DD"}` (どちらも省略・null 可。
+/// camera_id 無し = テナントの全カメラ、date 無し = cron と同じ直近 24 時間)
 fn auto_run_input(body: &str) -> Result<Op, ApiError> {
     if body.trim().is_empty() {
-        return Ok(Op::AutoRun { camera_id: None });
+        return Ok(Op::AutoRun { camera_id: None, range: None });
     }
     let b: AutoRunBody = serde_json::from_str(body)
-        .map_err(|_| bad("本文は空か {\"camera_id\": \"...\"} の JSON にしてください"))?;
+        .map_err(|_| bad("本文は空か {\"camera_id\": \"...\", \"date\": \"YYYY-MM-DD\"} の JSON にしてください"))?;
     let camera_id = b
         .camera_id
         .map(|v| Uuid::parse_str(&v).map_err(|_| bad("camera_id の形が正しくありません")))
         .transpose()?;
-    Ok(Op::AutoRun { camera_id })
+    let range = b
+        .date
+        .map(|d| jst_day(&d).ok_or_else(|| bad(DATE_FORMAT_MESSAGE)))
+        .transpose()?;
+    Ok(Op::AutoRun { camera_id, range })
+}
+
+/// `POST /auto-run` の `date` が未来の日 (その日の 00:00 JST が今より先) なら 400。[`parse`] は今の時刻を
+/// 持たないので、Worker が DB に触る前に呼ぶ
+pub fn check_auto_run_range(range: Option<(i64, i64)>, now_ms: i64) -> Result<(), ApiError> {
+    match range {
+        Some((from_ms, _)) if from_ms > now_ms => Err(bad("date に未来の日は指定できません")),
+        _ => Ok(()),
+    }
 }
 
 fn bad(message: &str) -> ApiError {
@@ -517,15 +545,8 @@ fn events_input(query: &str) -> Result<Op, ApiError> {
     let camera_id = get("camera_id")
         .and_then(|v| Uuid::parse_str(v).ok())
         .ok_or_else(|| bad("camera_id の形が正しくありません"))?;
-    let from_ms = get("date")
-        .filter(|d| d.len() == 10)
-        .and_then(|d| parse_time(&format!("{d}T00:00:00")))
-        .ok_or_else(|| bad("date は 2026-10-23 の形にしてください (JST の 1 日)"))?;
-    Ok(Op::Events {
-        camera_id,
-        from_ms,
-        to_ms: from_ms + 86_400_000,
-    })
+    let (from_ms, to_ms) = get("date").and_then(jst_day).ok_or_else(|| bad(DATE_FORMAT_MESSAGE))?;
+    Ok(Op::Events { camera_id, from_ms, to_ms })
 }
 
 /// `GET /tenko-identity?session_id=<uuid>`
@@ -1437,15 +1458,49 @@ mod tests {
     fn auto_run_takes_an_empty_body_or_a_camera_id() {
         let a = admin(false);
         let run = |body: &str| parse("POST", "/auto-run", "", body, &a, 60_000);
-        assert!(matches!(run(""), Ok(Op::AutoRun { camera_id: None })));
-        assert!(matches!(run("{}"), Ok(Op::AutoRun { camera_id: None })));
+        assert!(matches!(run(""), Ok(Op::AutoRun { camera_id: None, range: None })));
+        assert!(matches!(run("{}"), Ok(Op::AutoRun { camera_id: None, range: None })));
+        assert!(matches!(run(r#"{"date":null}"#), Ok(Op::AutoRun { camera_id: None, range: None })));
         let id = "00000000-0000-4000-8000-0000000000aa";
-        let Ok(Op::AutoRun { camera_id: Some(got) }) = run(&format!(r#"{{"camera_id":"{id}"}}"#)) else {
+        let Ok(Op::AutoRun { camera_id: Some(got), range: None }) = run(&format!(r#"{{"camera_id":"{id}"}}"#)) else {
             panic!("camera_id 付きは AutoRun{{Some}} になる");
         };
         assert_eq!(got, Uuid::parse_str(id).unwrap());
         assert_eq!(status(run(r#"{"camera_id":"not-a-uuid"}"#)), 400);
         assert_eq!(status(run("[")), 400);
+    }
+
+    #[test]
+    fn auto_run_takes_a_jst_date() {
+        let a = admin(false);
+        let run = |body: &str| parse("POST", "/auto-run", "", body, &a, 60_000);
+        // 2026-11-28 00:00 JST = 2026-11-27 15:00 UTC
+        let from = 1_795_791_600_000;
+        let id = "00000000-0000-4000-8000-0000000000aa";
+        let Ok(Op::AutoRun { camera_id: Some(_), range: Some(r) }) = run(&format!(r#"{{"camera_id":"{id}","date":"2026-11-28"}}"#)) else {
+            panic!("date 付きは range になる");
+        };
+        assert_eq!(r, (from, from + 86_400_000));
+        assert!(matches!(run(r#"{"date":"2026-11-28"}"#), Ok(Op::AutoRun { camera_id: None, range: Some(_) })));
+        for d in [r#""2026-11-28T00:00""#, r#""2026/11/28""#, r#""2026-13-01""#, r#""2026-11-2""#, r#""""#, "20261128"] {
+            let e = run(&format!(r#"{{"date":{d}}}"#)).err().unwrap_or_else(|| panic!("{d} は 400"));
+            assert_eq!(e.status, 400, "{d}");
+        }
+        assert_eq!(run(r#"{"date":"2026-11-2x"}"#).err().unwrap().message, "date は 2026-10-23 の形にしてください (JST の 1 日)");
+    }
+
+    #[test]
+    fn auto_run_rejects_a_future_date() {
+        let from = 1_795_791_600_000;
+        let day = Some((from, from + 86_400_000));
+        assert!(check_auto_run_range(None, 0).is_ok());
+        // その日のうち・過ぎた日は通す
+        assert!(check_auto_run_range(day, from).is_ok());
+        assert!(check_auto_run_range(day, from + 3_600_000).is_ok());
+        assert!(check_auto_run_range(day, from + 30 * 86_400_000).is_ok());
+        // 前の日のうち (= その日はまだ来ていない) は 400
+        let e = check_auto_run_range(day, from - 1).unwrap_err();
+        assert_eq!(e.status, 400);
     }
 
     #[test]

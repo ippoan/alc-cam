@@ -3,7 +3,8 @@
 //! 1 カメラ分の流れ ([`run_camera`]):
 //! 1. 走査の範囲 `[from, upper)` — `from = now - 24 時間` ([`LATE_LOOKBACK_MS`])、`upper = now`。遅れて届いた記録 (端末の回線断で
 //!    キューに溜まった分。発生時刻は過去) も拾うため、`rec_scanned_until` は範囲に使わない。重複は `cam_clip_events` で防ぐ。
-//!    24 時間を超えて届かなかった記録、24 時間を超えて次の回へ回され続けたまとまりは拾わない (SD の上書きと 1 回の一覧の量の上限として受け入れる)
+//!    24 時間を超えて届かなかった記録、24 時間を超えて次の回へ回され続けたまとまりは拾わない (SD の上書きと 1 回の一覧の量の上限として受け入れる)。
+//!    手動 (`POST /auto-run`) で日付を渡したときは、その日 (JST) の `[from, to)` を見る (上端は `min(to, now)`。[`scan_range`])
 //! 2. その範囲のイベント (本番の行と開発端末の行。`cam_clip_events` に在るものは除く。[`pg::auto_events`])
 //! 3. 各イベントの `[t - 10 秒, t + 10 秒]` を、重なる・接するものは 1 本にまとめる ([`group_events`])
 //! 4. SD の一覧を取り、閉じたファイルが覆う終わり ([`closed_until`]) までのまとまりだけを切る。越えるまとまりと
@@ -12,7 +13,8 @@
 //! 5. まとまりごとに、かかる SD ファイルを R2 へ (1 回の中で 1 ファイル 1 回だけ取り寄せる) → 切る → `cam_clips` に
 //!    1 行 (ready / failed) → `cam_clip_events` にイベントを 1 行ずつ。失敗しても再試行しない (failed の行とイベントが残る)
 //! 6. `rec_scanned_until` を、次の回へ回したまとまりがあればその頭 (最初のイベント - 10 秒)、無ければ `upper` にする。
-//!    画面の「走査済み」の表示用で、次の回の範囲は決めない。SD の一覧が取れなかった回は進めない
+//!    画面の「走査済み」の表示用で、次の回の範囲は決めない。SD の一覧が取れなかった回は進めない。
+//!    日付で回したときは書かない (「走査済み」は毎時の cron の進みを表すため)
 //!
 //! カメラと R2 は [`Recorder`] の向こう (Worker が実装し、tests/ は差し替える)。
 
@@ -162,9 +164,13 @@ pub fn plan(groups: Vec<Group>, closed_until: Option<i64>, max_groups: usize, up
     Plan { deferred: total - cut.len(), cut, scanned_until_ms }
 }
 
-/// 走査の範囲 `[from, upper)`
-pub fn scan_range(now_ms: i64) -> (i64, i64) {
-    (now_ms - LATE_LOOKBACK_MS, now_ms)
+/// 走査の範囲 `[from, upper)`。`range` (日付で回すときのその日の `[from, to)`) があればそれ (上端は今で切る)、
+/// 無ければ cron と同じ直近 24 時間
+pub fn scan_range(now_ms: i64, range: Option<(i64, i64)>) -> (i64, i64) {
+    match range {
+        Some((from, to)) => (from, to.min(now_ms)),
+        None => (now_ms - LATE_LOOKBACK_MS, now_ms),
+    }
 }
 
 /// カメラと R2 (Worker が実装する。wasm では JS の値を持つので `Send` を求めない)
@@ -233,7 +239,8 @@ pub fn camera_run_json(camera_id: Uuid, result: &Result<Outcome, String>) -> ser
     })
 }
 
-/// 1 カメラ分を流す。DB のエラーだけを `Err` で返す (カメラ・R2 の失敗は `cam_clips` の failed か `listing_failed`)
+/// 1 カメラ分を流す。DB のエラーだけを `Err` で返す (カメラ・R2 の失敗は `cam_clips` の failed か `listing_failed`)。
+/// `range` は日付で回すときのその日の `[from, to)` (cron は `None`)。`Some` のときは `rec_scanned_until` を書かない
 pub async fn run_camera<R: Recorder>(
     pg: &mut PgClient,
     tenant: Uuid,
@@ -241,18 +248,22 @@ pub async fn run_camera<R: Recorder>(
     rec: &mut R,
     now_ms: i64,
     max_groups: usize,
+    range: Option<(i64, i64)>,
 ) -> Result<Outcome, tokio_postgres::Error> {
     let mut out = Outcome::default();
-    let (from, upper) = scan_range(now_ms);
+    let (from, upper) = scan_range(now_ms, range);
     if from >= upper {
         return Ok(out);
     }
+    let track_scanned = range.is_none();
     let events = pg::auto_events(pg, tenant, cam.id, from, upper).await?;
     out.events = events.len();
     let groups = group_events(events, PAD_MS);
     out.groups = groups.len();
     let Some(first) = groups.first() else {
-        pg::set_scanned_until(pg, tenant, cam.id, upper).await?;
+        if track_scanned {
+            pg::set_scanned_until(pg, tenant, cam.id, upper).await?;
+        }
         return Ok(out);
     };
     let files = match rec.list(first.from_ms - LIST_LEAD_MS, upper).await {
@@ -304,7 +315,9 @@ pub async fn run_camera<R: Recorder>(
         let clip_id = pg::record_clip(pg, tenant, record).await?;
         pg::record_clip_events(pg, tenant, cam.id, clip_id, g.events).await?;
     }
-    pg::set_scanned_until(pg, tenant, cam.id, p.scanned_until_ms).await?;
+    if track_scanned {
+        pg::set_scanned_until(pg, tenant, cam.id, p.scanned_until_ms).await?;
+    }
     Ok(out)
 }
 
@@ -428,7 +441,11 @@ mod tests {
     }
 
     #[test]
-    fn scan_range_always_looks_24_hours_back() {
-        assert_eq!(scan_range(100_000_000), (100_000_000 - LATE_LOOKBACK_MS, 100_000_000));
+    fn scan_range_looks_24_hours_back_or_at_the_given_day() {
+        assert_eq!(scan_range(100_000_000, None), (100_000_000 - LATE_LOOKBACK_MS, 100_000_000));
+        // 過ぎた日はその日まるごと
+        assert_eq!(scan_range(500_000_000, Some((100_000_000, 186_400_000))), (100_000_000, 186_400_000));
+        // 今日は今まで
+        assert_eq!(scan_range(150_000_000, Some((100_000_000, 186_400_000))), (100_000_000, 150_000_000));
     }
 }

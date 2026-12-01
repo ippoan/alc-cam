@@ -82,14 +82,16 @@ pub fn max_groups(env: &Env) -> usize {
         .unwrap_or(DEFAULT_MAX_GROUPS)
 }
 
-/// テナント 1 件ぶん。`only_camera` があればそのカメラだけ。鍵はカメラが在るときに 1 回だけ引く (`key` に残し、
+/// テナント 1 件ぶん。`only_camera` があればそのカメラだけ。`range` は日付で回すときのその日 (cron は `None`)。鍵はカメラが在るときに 1 回だけ引く (`key` に残し、
 /// 取れなければ全カメラを飛ばす)。カメラの一覧が引けなければ Err (ログは出した後)。`label` はログの先頭 (cron / manual)
+#[allow(clippy::too_many_arguments)]
 pub async fn run_tenant(
     env: &Env,
     pg: &mut PgClient,
     tenant: Uuid,
     only_camera: Option<Uuid>,
     key: &mut Option<Option<String>>,
+    range: Option<(i64, i64)>,
     max_groups: usize,
     label: &str,
 ) -> Result<Vec<CameraRun>, tokio_postgres::Error> {
@@ -120,7 +122,7 @@ pub async fn run_tenant(
             }
         };
         let cam = AutoCamera { id: c.id, scanned_until_ms: c.scanned_until_ms };
-        let result = match run_camera(pg, tenant, &cam, &mut rec, js_sys::Date::now() as i64, max_groups).await {
+        let result = match run_camera(pg, tenant, &cam, &mut rec, js_sys::Date::now() as i64, max_groups, range).await {
             Ok(o) => {
                 console_log!("alc-cam: {label} camera {} {} in {}ms", c.id, o.line(), (js_sys::Date::now() - t0) as i64);
                 Ok(o)
@@ -157,7 +159,7 @@ pub async fn run(env: &Env) {
     let mut cameras_done = 0usize;
     for tenant in tenants {
         // 失敗のログは run_tenant が出す
-        if let Ok(runs) = run_tenant(env, &mut pg, tenant, None, &mut key, max_groups, "cron").await {
+        if let Ok(runs) = run_tenant(env, &mut pg, tenant, None, &mut key, None, max_groups, "cron").await {
             cameras_done += runs.iter().filter(|r| r.ran).count();
         }
     }
