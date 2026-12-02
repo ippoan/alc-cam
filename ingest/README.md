@@ -133,6 +133,7 @@ LAN で直接カメラに繋ぎ P2P で届けるので、Tunnel は要らない�
 今の binding:
 - `CAM_TS_NS320W_55` (TS-NS320W-55、ohishi-data の Tunnel)
 - `CAM_KUSHIRO` (釧路、拠点 PC の Tunnel `kushiro`)
+- `CAM_KITAKYU` (北九州 TS-NS320W、拠点 PC の Tunnel `kitakyu`)
 
 確認 (`wrangler dev --env local`: Hyperdrive・VPC Service を持たず、DB は `DATABASE_URL`、R2 は手元の模擬。カメラには届かず、
 `vpc_binding` を書く登録は 400 になる):
