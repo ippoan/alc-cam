@@ -1,9 +1,10 @@
 # 拠点の Chrome 拡張が native messaging で起動する常駐 `alc-cam-host`。
-# 拡張が開いている間だけ動き、カメラの RTSP を受けて (再エンコードなし) WebRTC で見る側へ P2P で送る。
+# 配信中 (担当カメラあり・待機中でない) の間は見る人が居なくても動き、カメラの RTSP を張ったままにして
+# (再エンコードなし) WebRTC で見る側へ P2P で送る。
 # シグナリング (cf-alc-signaling の /cam-room) は拡張が持ち、ここへは stdin/stdout の JSON で中継される。
 [package]
 name = "alc-cam-host"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2021"
 publish = false
 

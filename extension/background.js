@@ -5,7 +5,11 @@
 //                          └── この worker ─WebSocket─ /cam-room/<拠点ID> ──┘ (SDP だけ)
 //
 // 拠点側 (device) の振る舞いは alc-gw の docs/camera-relay-convention.md のとおり:
-// 見る側が入ってきたら (peer_joined) host が offer を作り (non-trickle)、出ていったら (peer_left) 畳む。
+// 見る側が入ってきたら (peer_joined) host が offer を作り (non-trickle)、出ていったら (peer_left) その人の PeerConnection を畳む。
+// 映り始めを速くするため、host (とカメラの RTSP) は見る人が居なくても配信中 (cam-room に入れて待機中でない) なら
+// 起動したままにする。host を止める (= TEARDOWN) のは「停止」・担当カメラの変更・待機への移行・Chrome の終了だけ
+// (cam-room の WebSocket の瞬断では止めない)。service worker が止まると port が切れて host も TEARDOWN して終わり、
+// 起き直した worker が起動し直す (前の host が終わるまで次の host は RTSP を張らない。host/src/lock.rs)。
 // cam-room には proto=2 で入り、見る人を複数 (DO が付ける viewer_id で区別) 同時に持つ。
 // v1 の部屋 (viewer_id が来ない) では viewer_id = '' の 1 人として同じ道を通る。
 //
@@ -27,8 +31,9 @@
 // 中身はパネルと同じ (状態 = status、停止/開始 = storage.local の enabled、更新確認 = checkHostUpdate)。docs/extension-messages.md
 //
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
-// host が動いていなければ (見る人なし) 確認のためだけに起動し、答えが来たら切る。host は自分の exe (次の起動から) と、
-// この拡張のフォルダ (%LOCALAPPDATA%\alc-cam\extension、見る人が居ない時だけ) を Release の版に入れ替える。
+// 配信中なら動いている host へ、そうでなければ (停止・待機・担当カメラ待ち) 確認のためだけに起動し、答えが来たら切る。
+// host は自分の exe と、この拡張のフォルダ (%LOCALAPPDATA%\alc-cam\extension、見る人が居ない時だけ) を Release の版に入れ替える。
+// exe を入れ替えた配信中の host は、見る人が居ないときに restart を言って終わり、ここ (lib/host.js) がすぐ起動し直す。
 // 拡張はディスクの manifest.json の版が動いている版と違えば chrome.runtime.reload() で読み込み直す。
 
 import { HOST_NAME, Host } from './lib/host.js';
@@ -37,9 +42,9 @@ import { CONTROL_ACTIONS, fetchMine, fromPwa, parseTokenMessage, redactRtsp, rts
 import { LEGACY_KEYS, PASSWORD_KEY, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
 
 const ALARM = 'alc-cam-watchdog';
-// 最後の見る人が離れてから host を止めるまで。stop を送った直後に port を切ると、
-// host が TEARDOWN を書く前に stdout が閉じて終わることがあるので少し待つ (入り直しの起動し直しも省ける)
-const HOST_IDLE_MS = 5_000;
+// cam-room に入れてから host (RTSP) を起動するまで。同位・上位の端末が配信中だと cam-room は受け入れてすぐ 4011 で
+// 閉じるので、その間に RTSP を張らない (待機の端末はカメラに触らない)。見る人が来たら待たずに起動する
+const HOST_WARM_DELAY_MS = 1_500;
 const UPDATE_ALARM = 'alc-cam-host-update';
 // 新しい拡張を見る人が居る間は待たせた (host の update の extension_deferred) とき、確認し直すまでの分
 const UPDATE_RETRY_ALARM = 'alc-cam-host-update-retry';
@@ -113,13 +118,21 @@ class Relay {
     this.viewers = new Map();
     this.host = null;
     this.hostReady = false;
-    this.idleTimer = null;
+    this.warmTimer = null;
 
     this.room = new CamRoom({
       url: () => roomUrl(s, liveToken()),
       standbyRetryMs: s.standbyRetryMs,
       onState: (state, detail) => {
-        if (state === 'standby') return report({ standby: true, signal: [detail, 'ok'] });
+        if (state === 'standby') {
+          // 待機へ移った (4011 / 4010): host を止めてカメラへ TEARDOWN。配信は上位の端末が持つ
+          if (this.host || this.warmTimer) {
+            this.stopHost();
+            report({ host: ['停止 (待機中)', ''], camera: ['-', ''] });
+          }
+          return report({ standby: true, signal: [detail, 'ok'] });
+        }
+        if (state === 'open') this.warmHostSoon();
         const label = { connecting: '接続中…', open: '接続済み', closed: '切断' }[state];
         report({ standby: false, signal: [detail ? `${label} (${detail})` : label, state === 'open' ? 'ok' : state === 'closed' ? 'warn' : ''] });
       },
@@ -128,42 +141,46 @@ class Relay {
   }
 
   start() {
-    report({ host: ['停止 (見る人なし)', ''], camera: ['-', ''], viewers: [] });
+    report({ host: ['停止 (cam-room に入ってから起動)', ''], camera: ['-', ''], viewers: [] });
     this.room.start();
   }
 
-  // host は見る人が居る間だけ動かす
+  // 配信中 (cam-room に入れて待機中でない) なら、見る人が居なくても host を起動して RTSP を張っておく
+  warmHostSoon() {
+    clearTimeout(this.warmTimer);
+    this.warmTimer = setTimeout(() => {
+      this.warmTimer = null;
+      if (!this.room.standby && this.room.ws?.readyState === WebSocket.OPEN) this.ensureHost();
+    }, HOST_WARM_DELAY_MS);
+  }
+
   ensureHost() {
-    clearTimeout(this.idleTimer);
+    clearTimeout(this.warmTimer);
+    this.warmTimer = null;
     if (this.host) return;
     this.hostReady = false;
     report({ host: ['起動中…', ''] });
     this.host = new Host({
       config: { rtsp_url: this.settings.rtspUrl, stun: this.settings.stun },
       onMessage: (msg) => this.onHost(msg),
-      onDown: (reason) => {
+      onDown: (reason, expected) => {
         this.hostReady = false;
         for (const v of this.viewers.values()) Object.assign(v, { ok: false, message: 'host 停止' });
-        report({ host: [`停止: ${reason}`, 'warn'] });
-        noteError(`host: ${reason}`);
+        if (expected) report({ host: ['起動し直し中 (自己更新)', ''] });
+        else {
+          report({ host: [`停止: ${reason}`, 'warn'] });
+          noteError(`host: ${reason}`);
+        }
         this.renderViewers();
       },
     });
     this.host.start();
   }
 
-  idleHost() {
-    if (this.viewers.size) return;
-    clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => {
-      if (this.viewers.size) return;
-      this.stopHost();
-      report({ host: ['停止 (見る人なし)', ''], camera: ['-', ''] });
-    }, HOST_IDLE_MS);
-  }
-
+  // port を切る = host の stdin が閉じ、host はカメラへ TEARDOWN してから終わる
   stopHost() {
-    clearTimeout(this.idleTimer);
+    clearTimeout(this.warmTimer);
+    this.warmTimer = null;
     this.host?.stop();
     this.host = null;
     this.hostReady = false;
@@ -187,15 +204,14 @@ class Relay {
       case 'peer_left':
         if (msg.role !== 'admin' || !this.viewers.delete(viewerId)) return;
         this.renderViewers();
+        // その人の PeerConnection だけ畳む (最後の 1 人でも RTSP は張ったまま)
         this.toHost({ type: 'stop', viewer_id: viewerId });
-        this.idleHost();
         break;
       case 'room_closed':
-        // cam-room の WebSocket が切れた = 見る人は全員居なくなったものとして畳む
+        // cam-room の WebSocket が切れた = 見る人は全員居なくなったものとして畳む。host は待機に移ったときだけ止める
         for (const id of this.viewers.keys()) this.toHost({ type: 'stop', viewer_id: id });
         this.viewers.clear();
         this.renderViewers();
-        this.idleHost();
         break;
       case 'sdp_answer':
         this.toHost({ type: 'sdp_answer', viewer_id: viewerId, sdp: msg.sdp });
@@ -217,7 +233,11 @@ class Relay {
         report({ host: [`起動 (v${msg.version})`, 'ok'], hostVersion: msg.version });
         // 起動直後・host が落ちて起動し直したとき、見る人がまだ居れば offer を作らせる
         for (const id of this.viewers.keys()) this.host.send({ type: 'start', viewer_id: id });
-        this.idleHost();
+        break;
+      case 'restart':
+        // 自己更新した exe で起動し直す (host はこの後 TEARDOWN して終わり、lib/host.js が待たずに起動し直す)
+        console.log('[host]', msg.message);
+        report({ host: ['起動し直し中 (自己更新)', ''] });
         break;
       case 'sdp_offer':
         // viewer_id '' は v1 の部屋 (DO が宛先を 1 人と決めている)
@@ -310,7 +330,7 @@ function checkHostUpdate() {
     relay.host.send({ type: 'update_check' });
     return '確認を始めました (配信中の host)';
   }
-  // 見る人のための host が起動中: 次の回に回す
+  // 配信の host が起動中: 次の回に回す
   if (relay?.host) return 'host の起動中です。次の回 (6 時間ごと) か、少し待ってもう一度';
   const port = chrome.runtime.connectNative(HOST_NAME);
   const timer = setTimeout(() => {

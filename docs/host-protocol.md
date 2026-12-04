@@ -1,9 +1,16 @@
 # 拡張 ⇄ alc-cam-host のメッセージ
 
 Chrome の native messaging (4 バイトの長さ + UTF-8 JSON、`host/src/native.rs`)。
-host は拡張の background service worker が、見る人が来た時に `connectNative('org.ippoan.alc_cam_host')` して起動し、
-最後の見る人が離れて約 5 秒後に port を切る (stdin が閉じる) と終わる。service worker が止まった時も stdin が閉じて終わり、
-起き直した service worker が見る人の居る部屋に繋ぎ直せば、また起動する。stdout にはこの枠以外を書かない (ログは stderr)。
+host は拡張の background service worker が `connectNative('org.ippoan.alc_cam_host')` して起動する。0.4.6 から、
+担当カメラがあって配信中 (cam-room に入れて待機中でない。入れてから 1.5 秒待つ) なら**見る人が居なくても起動したまま**にし、
+host は `config` を受けたらすぐカメラの RTSP を張る。拡張が port を切る (stdin が閉じる) のは「停止」・担当カメラの変更・
+待機への移行のときと、Chrome の終了・service worker の停止 (Chrome が切る) のときだけ。host は stdin が閉じたらカメラへ TEARDOWN を
+書き終えてから終わる (Chrome は port を切ってから約 2 秒で host を終わらせるので、読みの待ちを 250ms にしている)。
+起き直した service worker は配信中なら host を起動し直す。stdout にはこの枠以外を書かない (ログは stderr)。
+
+二重起動: 前の host が TEARDOWN を書き終える前に次の host が起動されても、次の host は同じカメラの印 (一時フォルダの
+`alc-cam-host-<カメラの host:port の SHA256 の頭>.lock` の排他ロック、`host/src/lock.rs`) が取れるまで RTSP を張らない
+(`camera` で「前の host が RTSP を閉じるのを待っています」)。印はプロセスが終われば (落ちても) OS が外す。
 
 1 台のカメラを複数人 (上限 4) が同時に見られる。見る人は cam-room の DO が付ける `viewer_id` で区別する
 (cam-room の v2。拡張は `?role=device&proto=2` で入る)。`viewer_id` が無い (古い拡張・v1 の部屋) ときは
@@ -13,12 +20,12 @@ host は拡張の background service worker が、見る人が来た時に `conn
 
 | type | 中身 | いつ |
 |---|---|---|
-| `config` | `rtsp_url`, `stun` (`host:port`) | 起動直後に 1 回 |
+| `config` | `rtsp_url`, `stun` (`host:port`) | 起動直後に 1 回。host はこれを受けたら見る人を待たずに RTSP を張る |
 | `start` | `viewer_id` | cam-room で `peer_joined {role: admin, viewer_id}` を受けた時 (見る人が来た)。同じ id なら作り直し |
-| `stop` | `viewer_id` | `peer_left {role: admin, viewer_id}` の時。cam-room の WebSocket が切れた時は居た全員ぶん |
+| `stop` | `viewer_id` | `peer_left {role: admin, viewer_id}` の時。cam-room の WebSocket が切れた時は居た全員ぶん。その人の PeerConnection だけ畳む (最後の 1 人でも RTSP は張ったまま) |
 | `sdp_answer` | `viewer_id`, `sdp` | cam-room から answer が来た時 |
 | `ice_candidate` | `viewer_id`, `candidate` (RTCIceCandidateInit) | 見る側が trickle で送ってきた時 (任意。読めなければ捨てる) |
-| `update_check` | — | 6 時間ごととパネルの「今すぐ確認」。host が動いていなければ拡張はこれだけのために起動し (`config` は送らない)、`update` の答えが来たら切る |
+| `update_check` | — | 6 時間ごととパネルの「今すぐ確認」。配信中は動いている host へ。host が動いていなければ (停止・待機・担当カメラ待ち) 拡張はこれだけのために起動し (`config` は送らない = RTSP は張らない)、`update` の答えが来たら切る |
 
 上限を超える `start`、知らない `viewer_id` の `sdp_answer` / `ice_candidate` は無視して `log` を返す。
 
@@ -28,10 +35,11 @@ host は拡張の background service worker が、見る人が来た時に `conn
 |---|---|---|
 | `ready` | `version` | 起動した。拡張は居る見る人ごとに `start` を送り直す (host が落ちて起動し直した時のため) |
 | `sdp_offer` | `viewer_id`, `sdp` | 拡張は cam-room へ `sdp_offer {viewer_id, sdp}` として送る (`viewer_id` が `""` なら付けない)。**候補は全部入っている (non-trickle)** |
-| `camera` | `ok`, `message` | カメラ (RTSP は 1 本) の状態 (受信中 / 再接続待ち / 停止)。文言に資格情報・宛先は入れない |
+| `camera` | `ok`, `message` | カメラ (RTSP は 1 本) の状態 (受信中 / 再接続待ち / 前の host の終わり待ち)。文言に資格情報・宛先は入れない |
 | `peer` | `viewer_id`, `ok`, `message` | その見る人との接続の状態 (answer 待ち / 接続 (P2P) / 失敗 / 離れた) |
 | `log` | `message` | 診断用 |
-| `update` | `state`, `current`, `latest`, `message`, `extension_deferred` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は次の起動から、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた (拡張は 2 分後に確認し直す) |
+| `restart` | `message` | (0.4.6〜) 自己更新で exe を入れ替えたので、見る人が居ない今のうちに TEARDOWN して終わる。拡張は待たずに起動し直す (古い拡張は知らない type を捨て、落ちたものとして 1 秒後に起動し直す) |
+| `update` | `state`, `current`, `latest`, `message`, `extension_deferred` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は見る人が居ないときに `restart` して新しい exe で起動し直す、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた (拡張は 2 分後に確認し直す) |
 
 ## host の中の流れ
 
@@ -46,17 +54,22 @@ host は拡張の background service worker が、見る人が来た時に `conn
 
 カメラ (`host/src/camera.rs`・`host/src/hub.rs`):
 
-- RTSP はカメラにつき 1 本 (`crates/cam-rtsp`、Digest 認証、TCP interleaved)。最初の見る人の `start` で開き、
-  最後の見る人が居なくなったらカメラへ TEARDOWN を送って畳む
+- RTSP はカメラにつき 1 本 (`crates/cam-rtsp`、Digest 認証、TCP interleaved)。`config` を受けたら開き、見る人が 0 人でも張ったまま。
+  カメラへ TEARDOWN を送るのは host が終わるとき (stdin が閉じた・`restart`) だけ
+- 切れたら (カメラの再起動・LAN の瞬断・10 秒何も来ない) 1 秒 → 2 → 4 … → 60 秒の指数バックオフで張り直す (1 分以上流れていれば 1 秒に戻す)。
+  見ている人の PeerConnection は畳まず、張り直した後の最初の IDR から流し直す。RTP の時刻はカメラが 0 から数え直しても
+  前の続きに付け替える (`hub` の `Timeline`。戻ると受け手が古いフレームとして捨てる)
 - 届いたフレームは、繋がっている見る人全員の PeerConnection へ複製して書く
 - 直近の GOP (キーフレームから) を 1 つ持つ。後から繋がった見る人にはまずそれを流し、以後は他の人と同じフレームを流す。
   キーフレームの AU は先頭に SPS/PPS を必ず含むので、途中参加でもデコーダが組める。
+  見る人が居ない間も GOP は更新し続けるので、最初の 1 人も繋がった瞬間に映る。RTSP が切れたら GOP は捨てる。
   GOP が無ければ (キーフレームがまだ来ていなければ) 次の IDR から流す
 
 カメラ中継規約 (ippoan/alc-gw の `docs/camera-relay-convention.md`) との対応:
 映像は H.264 パススルー (規約の「映像のみ」に対し、0.4.4 から音声を足した)・STUN のみ (TURN なし)・device 側 non-trickle・見る人の出入りで
-RTSP と PeerConnection を起こす/畳む、はすべて同じ。違いは device (拡張の service worker) が Chrome の動いている間だけ居ることと、
-cam-room v2 で見る人を複数持てることだけ。上り帯域は 人数 × stream2 になる。
+PeerConnection を起こす/畳む、は同じ。違いは device (拡張の service worker) が Chrome の動いている間だけ居ること、
+cam-room v2 で見る人を複数持てること、0.4.6 から RTSP を見る人の出入りではなく配信中かどうかで張る/閉じること
+(見る人が居ない間もカメラ → 拠点 PC の LAN に stream2 が 1 本流れる。上りの WAN は見る人が居なければ使わない)。上り帯域は 人数 × stream2 になる。
 
 ## 見る側 ⇄ host: 首振り (データチャネル `ptz`)
 
@@ -173,7 +186,8 @@ e2e の偽カメラ (`test/fake-rtsp.mjs` / `test/fake-cgi.mjs`) は AAC 32kHz �
 | 見る側 → host | `{"type":"update","action":"check"}` | 「更新を確認」を押した。確認中に重ねて来たものは捨てる |
 | host → 見る側 | `{"type":"update","event":"state","state","current","latest","message"}` (`state` は拡張への `update` と同じ: checking / latest / installed / deferred / failed / unsupported) | 確認の経過・結果。見る人全員へ |
 
-- host の exe は入れ替えるだけで、新しい版で動くのは次の起動から (見る人が全員抜けて host が終わり、次に誰かが繋いだとき)
+- host の exe は入れ替えた後、見る人が全員抜けたところで `restart` を拡張へ送って終わり、拡張が起動し直して新しい版で動く
+  (0.4.5 までは見る人が抜けると host が終わったので次の起動で自然に替わったが、0.4.6 から配信中は終わらないため)
 - 拡張は見る人が居る間は入れ替えない (`Part::Deferred`)。そのとき host → 拡張の `update` に `extension_deferred: true` を付け、
   拡張は 2 分後に確認し直す (まだ見る人が居ればまた待ち)。見る人が居なくなった後の確認で入れ替わり、拡張が読み込み直す
 - 入れ替え済みの exe と同じもの (SHA256 が同じ) は落とし直さない (待ちの間の確認し直しで 5MB を繰り返し落とさない)

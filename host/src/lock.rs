@@ -1,0 +1,62 @@
+//! 同じカメラへの RTSP を、この PC (ユーザー) で 1 本に絞る印。
+//!
+//! service worker が止まって起き直すと、前の host (stdin が閉じて TEARDOWN を書いている最中) が終わる前に
+//! 次の host が起動されることがある。次の host はこの印が取れるまで (= 前の host が終わるまで) カメラに繋がない。
+//! 印は一時フォルダのファイルの排他ロック (`File::try_lock`)。プロセスが終われば (落ちても) OS が外す。
+//! ファイルの名前はカメラの宛先 (host:port) の SHA256 の頭 (資格情報もパスも入れない)。
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::PathBuf;
+
+use crate::update::sha256_hex;
+
+/// 持っている間だけ効く。落とすと外れる
+pub struct CameraLock {
+    _file: File,
+}
+
+pub fn path_for(rtsp_url: &str) -> PathBuf {
+    let key = cam_rtsp::target(rtsp_url).map(|(h, p)| format!("{}:{p}", h.to_ascii_lowercase())).unwrap_or_default();
+    std::env::temp_dir().join(format!("alc-cam-host-{}.lock", &sha256_hex(key.as_bytes())[..16]))
+}
+
+/// 取れれば `Ok(Some)`、他の host が持っていれば `Ok(None)`。印のファイル自体が扱えなければ Err
+/// (呼び手は配信を止めないよう、印なしで進む)
+pub fn try_acquire(rtsp_url: &str) -> Result<Option<CameraLock>, String> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path_for(rtsp_url))
+        .map_err(|e| format!("RTSP の印のファイルが開けません ({})", e.kind()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(CameraLock { _file: file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(format!("RTSP の印が取れません ({})", e.kind())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_holder_per_camera() {
+        let url = "rtsp://u:p@lock-test.invalid:8554/stream2";
+        let first = try_acquire(url).unwrap().expect("1 本目は取れる");
+        assert!(try_acquire(url).unwrap().is_none(), "持っている間は 2 本目が取れない");
+        // 別のカメラは別の印
+        assert!(try_acquire("rtsp://lock-test.invalid:8555/stream2").unwrap().is_some());
+        drop(first);
+        assert!(try_acquire(url).unwrap().is_some(), "外したら取れる");
+    }
+
+    #[test]
+    fn path_has_no_credentials() {
+        let p = path_for("rtsp://admin:secret@cam.local:554/stream2");
+        let s = p.to_string_lossy();
+        assert!(!s.contains("secret") && !s.contains("admin") && !s.contains("cam.local"));
+        // 資格情報・パスが違っても同じカメラなら同じ印
+        assert_eq!(p, path_for("rtsp://other:pw@CAM.local:554/stream1"));
+    }
+}
