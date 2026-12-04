@@ -37,7 +37,21 @@
     if (sendStop) ptzChannel?.send(JSON.stringify({ type: 'talk', action: 'stop' }));
   };
 
-  ws.onopen = () => (camState.ws = 'open');
+  // 映り始めの速さ: cam-room に入った時刻・answer を返した時刻から、最初のフレームが描かれるまで (ミリ秒、offer ごと)
+  let joinedAt = 0;
+  let answeredAt = 0;
+  const watchFirstFrame = () => {
+    const offer = camState.offers;
+    video.requestVideoFrameCallback(() => {
+      if (camState.offers !== offer) return;
+      const now = performance.now();
+      camState.firstFrame = { fromJoinMs: Math.round(now - joinedAt), fromAnswerMs: Math.round(now - answeredAt) };
+    });
+  };
+  ws.onopen = () => {
+    camState.ws = 'open';
+    joinedAt = performance.now();
+  };
   ws.onclose = () => (camState.ws = 'closed');
   ws.onmessage = async (ev) => {
     const msg = JSON.parse(ev.data);
@@ -45,11 +59,16 @@
     camState.offers++;
     // 新しい offer (device の入れ替え・入り直し) のデコード数は 0 から数え直す
     camState.framesDecoded = 0;
+    camState.firstFrame = null;
     pc?.close();
-    pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    // ?stun=0: STUN なし (LAN の候補だけ。収集がすぐ終わるので、映り始めの速さを host 側の待ちだけで測れる)
+    pc = new RTCPeerConnection({ iceServers: params.get('stun') === '0' ? [] : [{ urls: 'stun:stun.l.google.com:19302' }] });
     pc.ontrack = (e) => {
       if (e.track.kind === 'audio') document.getElementById('a').srcObject = new MediaStream([e.track]);
-      else video.srcObject = new MediaStream([e.track]);
+      else {
+        video.srcObject = new MediaStream([e.track]);
+        watchFirstFrame();
+      }
     };
     pc.onconnectionstatechange = () => (camState.pc = pc.connectionState);
     pc.ondatachannel = (e) => {
@@ -78,6 +97,7 @@
       pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && r();
       setTimeout(r, 3000);
     });
+    answeredAt = performance.now();
     ws.send(JSON.stringify({ type: 'sdp_answer', sdp: pc.localDescription.sdp }));
   };
 

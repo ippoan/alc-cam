@@ -53,9 +53,12 @@ pub enum Out {
     /// 自己更新の状況。`state` は checking / latest / installed / deferred / failed / unsupported (checking 以外で終わり)。
     /// `extension_deferred`: 新しい拡張を見る人が居なくなるまで待たせた (拡張は少し後に確認し直す。0.4.5〜)
     Update { state: &'static str, current: &'static str, latest: Option<String>, message: String, extension_deferred: bool },
+    /// 自己更新で exe を入れ替えたので、見る人が居ない今のうちに終わる (TEARDOWN してから)。
+    /// 拡張は待たずに起動し直す (0.4.6〜。古い拡張は知らない type を捨て、port が切れたのを見て起動し直す)
+    Restart { message: String },
 }
 
-/// 1 通読む。stdin が閉じたら `Ok(None)` (= 拡張が閉じた。host は終わる)
+/// 1 通読む。stdin が閉じたら `Ok(None)` (= 拡張が閉じた。host は TEARDOWN して終わる)
 pub fn read(r: &mut impl Read) -> io::Result<Option<Result<In, String>>> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len) {

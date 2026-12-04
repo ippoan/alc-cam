@@ -1,9 +1,12 @@
-//! host と拡張の自己更新。拡張が `update_check` を送った時だけ動く (見る人が居ない時は拡張が確認のためだけに起動する)。
+//! host と拡張の自己更新。拡張が `update_check` を送った時だけ動く (配信中なら動いている host に、
+//! そうでなければ (停止・待機・担当カメラなし) 拡張が確認のためだけに起動した host に)。
 //!
 //!   1. GitHub の最新 Release の `alc-cam.json` ({"version","host_sha256","extension_sha256"}) を読む
 //!   2. host: 自分の版より新しければ、その版の Release の `alc-cam-host.exe` を落として SHA256 を確かめ、
 //!      同じフォルダに `.new-<pid>` で書き、実行中の exe を `.old` へ rename してから `.new-<pid>` を exe へ rename する
-//!      (Windows は実行中の exe を消せないが rename はできる)。新版は次の起動から。`.old` は次の起動で消す
+//!      (Windows は実行中の exe を消せないが rename はできる)。新版は次の起動から。`.old` は次の起動で消す。
+//!      配信中の host は見る人が居なくても起動したままなので、入れ替えたら見る人が居ないときに自分から終わり
+//!      (`should_restart`、拡張へ `restart`)、拡張が起動し直して新版になる
 //!   3. 拡張: exe の隣の `extension\` (拠点で chrome://extensions から読み込んだフォルダ) の manifest.json より
 //!      新しければ、`alc-cam-extension.zip` を落として SHA256 を確かめ、`extension.new-<pid>` に展開し、
 //!      manifest の版と key (= 拡張 ID) を確かめてから `extension` と rename で入れ替える。
@@ -281,6 +284,12 @@ pub fn cleanup(exe: &Path) {
     }
 }
 
+/// 入れ替えた exe で起動し直すときか。見る人が 1 人でも居れば待つ (映像を切らない)。
+/// config の無い host (確認のためだけに起動された) は拡張がすぐ切るので起動し直さない
+pub fn should_restart(host_installed: bool, viewers: usize, relaying: bool) -> bool {
+    host_installed && viewers == 0 && relaying
+}
+
 /// 拡張へ返す `update` の state と文言
 pub fn summarize(o: &Outcome) -> (&'static str, String) {
     let v = &o.latest;
@@ -288,7 +297,7 @@ pub fn summarize(o: &Outcome) -> (&'static str, String) {
     for (what, part) in [("host", &o.host), ("拡張", &o.extension)] {
         match part {
             Part::Failed(e) => notes.push(e.clone()),
-            Part::Installed if what == "host" => notes.push(format!("host を v{v} にしました (次の起動から)")),
+            Part::Installed if what == "host" => notes.push(format!("host を v{v} にしました (見る人が居ないときに起動し直します)")),
             Part::Installed => notes.push(format!("拡張を v{v} にしました (再読み込みします)")),
             Part::Deferred => notes.push(format!("拡張の v{v} は見る人が居なくなってから入れます")),
             Part::Missing => notes.push("拡張が host の隣の extension フォルダに無いので、拡張は更新しません".into()),
@@ -439,6 +448,16 @@ mod tests {
 
     const IDLE: &dyn Fn() -> bool = &|| false;
     const BUSY: &dyn Fn() -> bool = &|| true;
+
+    #[test]
+    fn restarts_only_when_nobody_watches() {
+        assert!(should_restart(true, 0, true));
+        // 見る人が居る間は待つ
+        assert!(!should_restart(true, 1, true));
+        // 入れ替えていない・確認のためだけの host
+        assert!(!should_restart(false, 0, true));
+        assert!(!should_restart(true, 0, false));
+    }
 
     #[test]
     fn compares_versions() {

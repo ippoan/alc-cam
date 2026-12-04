@@ -39,18 +39,24 @@ async function waitFor(fn, ms, label) {
   }
 }
 // pgrep -f <パス> は execSync の sh -c 自身にも当たるので、プロセス名で完全一致を見る
-const hostRunning = () => {
+const hostPids = () => {
   try {
-    return execSync('pgrep -x alc-cam-host').toString().trim().length > 0;
+    return execSync('pgrep -x alc-cam-host').toString().trim().split('\n').filter(Boolean);
   } catch {
-    return false;
+    return [];
   }
 };
+const hostRunning = () => hostPids().length > 0;
+// 拡張と host の版 (manifest.json と host/Cargo.toml は揃えて上げる)
+const VERSION = JSON.parse(await fs.readFile(path.join(here, '../extension/manifest.json'), 'utf8')).version;
 
 // URL に入れると壊れる文字を含むパスワード (拡張が URL エンコードし、host がデコードすること)
 const CAM_USER = 'admin';
 const CAM_PASS = 'p@ss:w/rd%';
-const camera = startFakeRtsp({ host: lanIp, port: 8554, user: CAM_USER, pass: CAM_PASS });
+// 本物のカメラに寄せて RTSP の手順に 1.5 秒かかり、映像は生放送の途中から (最初の IDR まで最大 2 秒)。
+// 前の版 (見る人が来てから RTSP を張る) は最初の 1 人がこの両方を待つ
+const HANDSHAKE_DELAY_MS = 1500;
+const camera = startFakeRtsp({ host: lanIp, port: 8554, user: CAM_USER, pass: CAM_PASS, handshakeDelayMs: HANDSHAKE_DELAY_MS });
 // 首振りの CGI (本物は 80 番。host は ALC_CAM_HTTP_PORT を見る。Chromium から起動される host へ環境変数で渡る)
 const cgi = startFakeCgi({ host: lanIp, port: CGI_PORT, user: CAM_USER, pass: CAM_PASS });
 process.env.ALC_CAM_HTTP_PORT = String(CGI_PORT);
@@ -154,24 +160,42 @@ try {
   const mineBefore = mine.calls.length;
   results.extRefetch = await pwaSend({ type: 'cam_control', action: 'refetch' });
   results.extRefetchCalls = mine.calls.length - mineBefore;
-  // 停止 → 開始
+  // 配信中は見る人が居なくても RTSP を張っている (停止の前に張り終えるのを待つ)
+  await waitFor(() => camera.stats.active === 1 && hostRunning(), 15_000, '配信中の RTSP (停止の前)');
+  // 停止 → 開始。停止はカメラへ TEARDOWN し、host も止める
   const leftBeforeStop = signaling.log.filter((l) => l === 'device left').length;
+  const teardownsBeforeStop = camera.stats.teardowns;
   results.extStop = await pwaSend({ type: 'cam_control', action: 'stop' });
   await waitFor(() => signaling.log.filter((l) => l === 'device left').length > leftBeforeStop, 10_000, '点呼の画面の停止で cam-room から抜ける');
+  await waitFor(() => camera.stats.active === 0 && !hostRunning(), 10_000, '停止で RTSP を閉じて host が終わる');
+  results.stopTeardown = { teardowns: camera.stats.teardowns - teardownsBeforeStop, active: camera.stats.active, hostRunning: hostRunning() };
   results.extStoppedStatus = await camStatus();
   const joinsBeforeStart = deviceJoins();
   results.extStart = await pwaSend({ type: 'cam_control', action: 'start' });
   await waitFor(() => deviceJoins() > joinsBeforeStart, 10_000, '点呼の画面の開始で cam-room に入り直す');
   results.extUnknown = await pwaSend({ type: 'cam_control', action: 'rm -rf' });
-  // パネル (拡張のページ) は開いていない
-  results.beforeViewer = { ...camera.stats, hostRunning: hostRunning(), extPages: ctx.pages().filter((p) => p.url().startsWith('chrome-extension://')).length };
+  // 見る人が居なくても、配信中なら host が起動して RTSP を 1 本張る (パネル = 拡張のページは開いていない)
+  await waitFor(() => camera.stats.active === 1, 15_000, '見る人なしで RTSP を張る');
+  // 張ったまま揺れない (張り直さない) こと、GOP (2 秒ごとの IDR) が溜まることを待つ
+  const sessionsIdle = camera.stats.sessions;
+  await sleep(3000);
+  results.beforeViewer = {
+    ...camera.stats,
+    idleNewSessions: camera.stats.sessions - sessionsIdle,
+    hosts: hostPids().length,
+    extPages: ctx.pages().filter((p) => p.url().startsWith('chrome-extension://')).length,
+  };
+  const sessionsBeforeViewers = camera.stats.sessions;
 
-  const openViewer = async (site = 'test-site') => {
+  // stun=false: 見る側の ICE の収集を待たない (映り始めの速さを測る人)
+  const openViewer = async (site = 'test-site', { stun = true } = {}) => {
     const page = await viewerBrowser.newPage();
-    await page.goto(`http://localhost:${SIG_PORT}/viewer.html?site=${site}`);
+    await page.goto(`http://localhost:${SIG_PORT}/viewer.html?site=${site}${stun ? '' : '&stun=0'}`);
     return page;
   };
   const decoded = (page) => page.evaluate(() => window.camState.framesDecoded ?? 0);
+  // 最初のフレームが描かれるまで (viewer.html が cam-room に入った時刻・answer を返した時刻から測る)
+  const firstFrame = (page, label) => waitFor(() => page.evaluate(() => window.camState.firstFrame), 30_000, label);
   const decodes = (page, n, label) => waitFor(async () => ((await decoded(page)) > n ? page.evaluate(() => window.camState) : null), 30_000, label);
   // 2 秒の間に増えたか (= まだ映像が流れているか)
   const stillFlowing = async (page) => {
@@ -180,12 +204,14 @@ try {
     return (await decoded(page)) - before;
   };
 
-  // A が見ている途中で B が入る (同時に 2 人)
-  const a = await openViewer();
+  // 見る人が居ない状態から A が来る: RTSP は張ってあり GOP もあるので、繋がった瞬間に映る
+  const a = await openViewer('test-site', { stun: false });
+  results.firstFrameA = await firstFrame(a, 'A の最初のフレーム');
   results.a = await decodes(a, 30, 'A のデコード');
+  // A が見ている途中で B が入る (同時に 2 人)
   const b = await openViewer();
   results.b = await decodes(b, 15, 'B (途中参加) のデコード');
-  results.bothWatching = { aDelta: await stillFlowing(a), camera: { ...camera.stats } };
+  results.bothWatching = { aDelta: await stillFlowing(a), camera: { ...camera.stats }, newSessions: camera.stats.sessions - sessionsBeforeViewers };
   await a.screenshot({ path: path.join(here, 'e2e-viewer.png') });
 
   // 首振り: 映像と同じ PeerConnection のデータチャネル ptz で host へ。A と B が同時に押す
@@ -232,6 +258,7 @@ try {
     a: await waitFor(async () => ((await audioOf(a)).energy > 0 ? audioOf(a) : null), 15_000, 'A に音が届く'),
     b: await waitFor(async () => ((await audioOf(b)).energy > 0 ? audioOf(b) : null), 15_000, 'B に音が届く'),
     audioSetups: camera.stats.audioSetups,
+    sessions: camera.stats.sessions,
   };
   // 通話: A が押す → カメラのスピーカーへ 1 本。B が後から押すと B に替わる (繋ぎ直さない)。離したら切る
   results.talkCaps = await waitFor(() => a.evaluate(() => window.camState.talk.caps), 10_000, 'talk の caps');
@@ -272,14 +299,21 @@ try {
   await sleep(1000);
   results.afterALeft = { bDelta: await stillFlowing(b), camera: { ...camera.stats } };
 
-  // 最後の 1 人 (B) が離れたらカメラを畳み、host も止める
+  // 最後の 1 人 (B) が離れても TEARDOWN しない (PeerConnection だけ畳む)。前の版の 5 秒の猶予より長く待つ
+  const teardownsBeforeLastLeave = camera.stats.teardowns;
+  const pidsBeforeLastLeave = hostPids();
   await b.close();
-  await waitFor(() => camera.stats.closed >= 1, 10_000, 'カメラの切断');
-  await waitFor(() => !hostRunning(), 15_000, '見る人が居なくなって host 終了');
-  results.afterAllLeft = { ...camera.stats, hostRunning: hostRunning() };
+  await sleep(7000);
+  results.afterAllLeft = {
+    ...camera.stats,
+    teardownsSinceLeave: camera.stats.teardowns - teardownsBeforeLastLeave,
+    samePid: JSON.stringify(hostPids()) === JSON.stringify(pidsBeforeLastLeave),
+    viewers: (await swStatus()).viewers.length,
+  };
 
-  // 入り直しで再び映る。パネルを開いて状態を見て、閉じても映り続ける
-  const c = await openViewer();
+  // 誰も見ていない状態から C が来る: 待たずに映る。パネルを開いて状態を見て、閉じても映り続ける
+  const c = await openViewer('test-site', { stun: false });
+  results.firstFrameC = await firstFrame(c, 'C の最初のフレーム');
   results.c = await decodes(c, 15, 'C (入り直し) のデコード');
   const panel = await ctx.newPage();
   await panel.goto(`chrome-extension://${EXT_ID}/panel.html`);
@@ -293,6 +327,24 @@ try {
   await sleep(1000);
   results.afterPanelClosed = { cDelta: await stillFlowing(c), hostRunning: hostRunning() };
 
+  // カメラが落ちて (再起動・LAN の瞬断) 戻ると、host は起動したまま RTSP を張り直し、C にまた映る
+  const sessionsBeforeDown = camera.stats.sessions;
+  const pidsBeforeDown = hostPids();
+  await camera.down();
+  const downAt = Date.now();
+  await sleep(3000);
+  results.cameraDownStatus = (await swStatus()).camera;
+  await camera.up();
+  await waitFor(() => camera.stats.sessions > sessionsBeforeDown && camera.stats.active === 1, 20_000, 'カメラが戻って RTSP を張り直す');
+  results.cameraBackSec = (Date.now() - downAt) / 1000;
+  await sleep(1000);
+  results.afterCameraRestart = {
+    cDelta: await stillFlowing(c),
+    samePid: JSON.stringify(hostPids()) === JSON.stringify(pidsBeforeDown),
+    active: camera.stats.active,
+    offers: await c.evaluate(() => window.camState.offers),
+  };
+
   // keepalive: 20 秒ごとに完全一致の ping (= モックの自動応答に当たり、従来の ping 分岐に来ない)
   await waitFor(() => signaling.keepalive.device >= 1, 25_000, 'keepalive の ping');
   results.keepalive = { ...signaling.keepalive, constant: KEEPALIVE_PING, legacyPings: signaling.log.filter((l) => l === 'device: ping').length };
@@ -305,6 +357,10 @@ try {
   await cdpPage.goto(`chrome-extension://${EXT_ID}/panel.html`);
   const cdp = await ctx.newCDPSession(cdpPage);
   await cdp.send('ServiceWorker.enable');
+  // 起き直しの間、host のプロセスの数を見張る (二重に起動しない)
+  let maxHosts = 0;
+  const hostWatch = setInterval(() => (maxHosts = Math.max(maxHosts, hostPids().length)), 100);
+  const maxActiveBeforeSw = camera.stats.maxActive;
   await cdp.send('ServiceWorker.stopAllWorkers');
   await cdpPage.close();
   await waitFor(() => signaling.log.slice(-50).includes('device left'), 10_000, 'service worker 停止で device 切断');
@@ -316,7 +372,9 @@ try {
   await sleep(3000);
   results.afterSwRestart = { cDelta: await stillFlowing(c), camState: await c.evaluate(() => window.camState) };
   await c.close();
-  await waitFor(() => !hostRunning(), 15_000, 'host 終了 (SW 再起動後)');
+  await sleep(2000);
+  clearInterval(hostWatch);
+  results.swRestartHosts = { maxHosts, hosts: hostPids().length, maxActiveBefore: maxActiveBeforeSw, maxActive: camera.stats.maxActive, active: camera.stats.active };
 
   // DB の担当カメラが変わったら (次に鍵が届いたとき) 繋ぎ直す: v1 の部屋 (proto を知らない古い DO) でも 1 人なら映る
   mine.cameras = [camEntry('v1-site')];
@@ -327,7 +385,8 @@ try {
   const d = await openViewer('v1-site');
   results.v1 = await decodes(d, 15, 'v1 の部屋のデコード');
   await d.close();
-  await waitFor(() => !hostRunning(), 15_000, 'host 終了 (v1)');
+  // 担当カメラの変更は前の host を止めて (TEARDOWN) 起動し直す。張っているのは 1 本だけ
+  results.afterV1 = { active: camera.stats.active, hosts: hostPids().length };
 
   // 拡張のページから storage を書く (service worker は起き直して別物になっている)
   const setStorage = async (obj) => {
@@ -337,8 +396,9 @@ try {
     await page.close();
   };
 
-  // host の自己更新: 見る人が居なくても「今すぐ確認」で確認のためだけに host を起こし、答えが来たら止める
+  // host の自己更新: 配信中は見る人が居なくても host が動いているので、「今すぐ確認」はその host が答え、host は動き続ける
   // (Linux の host は入れ替えないので unsupported が返る。GitHub には出ない)
+  const pidsBeforeUpdate = hostPids();
   const upd = await ctx.newPage();
   await upd.goto(`chrome-extension://${EXT_ID}/panel.html`);
   await upd.click('#update-check');
@@ -347,8 +407,8 @@ try {
     return t.includes('Windows だけ') ? t : null;
   }, 10_000, 'パネルに host の更新状況');
   await upd.close();
-  await waitFor(() => !hostRunning(), 10_000, '確認のためだけの host が終わる');
-  results.afterUpdateCheck = { hostRunning: hostRunning() };
+  await sleep(1000);
+  results.afterUpdateCheck = { samePid: JSON.stringify(hostPids()) === JSON.stringify(pidsBeforeUpdate) && pidsBeforeUpdate.length === 1, active: camera.stats.active };
   // 点呼の画面の「更新確認」も同じ確認 (結果と時刻が状態に出る)
   const updAt = (await camStatus()).updateAt;
   results.extUpdate = await pwaSend({ type: 'cam_control', action: 'update_check' });
@@ -356,7 +416,6 @@ try {
     const st = await camStatus();
     return st.updateAt > updAt && st.updateState !== 'checking' ? st : null;
   }, 10_000, '点呼の画面の更新確認');
-  await waitFor(() => !hostRunning(), 10_000, '確認のためだけの host が終わる (点呼の画面から)');
 
   // host が拡張のフォルダを入れ替えた後の形: ディスクの manifest.json の版が上がっていれば、確認の答えで読み込み直す
   const manifestPath = path.join(extDir, 'manifest.json');
@@ -394,15 +453,32 @@ try {
   results.afterReloadToken = signaling.deviceTokens.at(-1).token;
   await pwa.close();
 
-  // 「停止」(enabled=false) で cam-room から抜ける
+  // 「停止」(enabled=false) で cam-room から抜け、カメラへ TEARDOWN して host も止める
+  await waitFor(() => camera.stats.active === 1 && hostRunning(), 15_000, '鍵が届いた後の RTSP');
   const leftBefore = signaling.log.filter((l) => l === 'device left').length;
+  const teardownsBeforeToggle = camera.stats.teardowns;
   await setStorage({ enabled: false });
   await waitFor(() => signaling.log.filter((l) => l === 'device left').length > leftBefore, 10_000, '停止で cam-room から抜ける');
-  results.stoppedByToggle = true;
+  await waitFor(() => camera.stats.active === 0 && !hostRunning(), 10_000, '停止で TEARDOWN して host が終わる');
+  results.stoppedByToggle = { teardowns: camera.stats.teardowns - teardownsBeforeToggle };
+
+  // 停止中の「今すぐ確認」は確認のためだけに host を起こし (RTSP は張らない)、答えが来たら止める
+  const sessionsWhileStopped = camera.stats.sessions;
+  const upd3 = await ctx.newPage();
+  await upd3.goto(`chrome-extension://${EXT_ID}/panel.html`);
+  await upd3.click('#update-check');
+  results.updateWhileStopped = await waitFor(async () => {
+    const t = await upd3.evaluate(() => document.getElementById('st-update').textContent);
+    return t.includes('Windows だけ') && t.includes(`host v${VERSION}`) ? t : null;
+  }, 10_000, '停止中の更新の確認');
+  await upd3.close();
+  await waitFor(() => !hostRunning(), 10_000, '確認のためだけの host が終わる');
+  results.afterUpdateWhileStopped = { hostRunning: hostRunning(), newSessions: camera.stats.sessions - sessionsWhileStopped };
   results.signaling = signaling.log;
 } catch (e) {
   results.error = String(e);
 } finally {
+  results.camera = { ...camera.stats };
   await ctx.close();
   await viewerBrowser.close();
   camera.close();
@@ -418,15 +494,18 @@ const checks = results.error ? {} : {
   extStatus: (() => {
     const st = results.extStatus;
     const json = JSON.stringify(st);
-    return st?.version === '0.4.5' && st.enabled === true && st.tokenLive === true && st.tokenSub === TOKEN_SUB &&
+    return st?.version === VERSION && st.enabled === true && st.tokenLive === true && st.tokenSub === TOKEN_SUB &&
       st.assigned?.id === 'test-site' && st.signal?.[0] === '接続済み' && !json.includes(CAM_PASS) && !json.includes('eyJ') && !json.includes('rtsp://');
   })(),
   // 取り直しは /cameras/mine を 1 回呼び、同じカメラなら繋ぎ直さない
   extRefetch: results.extRefetch?.ok === true && results.extRefetchCalls === 1,
   extStopStart: results.extStop?.ok === true && results.extStoppedStatus?.enabled === false && results.extStart?.ok === true &&
     results.extStart.status?.enabled === true,
+  // 停止したらカメラへ TEARDOWN し、host も止まる
+  teardownOnStop: results.stopTeardown.teardowns >= 1 && results.stopTeardown.active === 0 && !results.stopTeardown.hostRunning &&
+    results.stoppedByToggle.teardowns >= 1,
   extUnknownRejected: results.extUnknown?.ok === false,
-  extUpdateCheck: results.extUpdate?.ok === true && results.extUpdateStatus?.updateState === 'unsupported' && results.extUpdateStatus.hostVersion === '0.4.5',
+  extUpdateCheck: results.extUpdate?.ok === true && results.extUpdateStatus?.updateState === 'unsupported' && results.extUpdateStatus.hostVersion === VERSION,
   // 鍵は alc.ippoan.org からだけ受ける (他の origin には chrome.runtime.sendMessage 自体が生えない = 状態も操作も届かない)
   pwaOnly: results.evilHasSendMessage === 'undefined' && results.token1Reply?.ok === true,
   zeroCamerasReason: !!results.zeroCameras,
@@ -442,23 +521,40 @@ const checks = results.error ? {} : {
   keepsConnectionOnRefresh: results.refresh.joins === 0 && results.refresh.left === 0,
   // 鍵が無くても (service worker の起き直し) 写しで繋ぎ直す。次の鍵では新しい鍵で入る
   reconnectsWithoutToken: results.swRestartToken === '' && results.v1Token === fakeToken(4),
-  // パネルを開かずに cam-room に繋ぎ、見る人が来るまでカメラにも host にも触らない
-  startsWithoutPanel: results.beforeViewer.extPages === 0 && results.beforeViewer.sessions === 0 && !results.beforeViewer.hostRunning,
-  // 2 人同時でも RTSP は 1 本、A も流れ続けている
-  oneRtspForTwo: results.bothWatching.camera.sessions === 1 && results.bothWatching.aDelta > 0,
+  // パネルを開かずに cam-room に繋ぎ、配信中なら見る人が居なくても host を起動して RTSP を 1 本張っている (張り直さない)
+  rtspWithoutViewer: results.beforeViewer.extPages === 0 && results.beforeViewer.active === 1 && results.beforeViewer.hosts === 1 &&
+    results.beforeViewer.idleNewSessions === 0,
+  // 見る人が居ない状態から来た人に、待たずに映る: cam-room に入ってから最初のフレームまで 1 秒未満。
+  // 前の版は RTSP の手順 (HANDSHAKE_DELAY_MS) と最初の IDR を待つので必ず超える (手元で前の版 1.7〜2.7 秒、この版 0.2 秒前後)
+  fastFirstFrame: [results.firstFrameA, results.firstFrameC].every((f) => f.fromJoinMs < 1000),
+  // 2 人同時でも RTSP は 1 本 (見る人のために張り直さない)、A も流れ続けている
+  oneRtspForTwo: results.bothWatching.camera.active === 1 && results.bothWatching.newSessions === 0 && results.bothWatching.aDelta > 0,
   // 片方が離れてももう片方は流れ、カメラは畳まない
-  otherKeepsFlowing: results.afterALeft.bDelta > 0 && results.afterALeft.camera.teardowns === 0,
-  // 最後の 1 人で TEARDOWN、host も止まる
-  teardownOnLastLeave: results.afterAllLeft.teardowns >= 1 && results.afterAllLeft.sessions === 1 && !results.afterAllLeft.hostRunning,
+  otherKeepsFlowing: results.afterALeft.bDelta > 0 && results.afterALeft.camera.teardowns === results.bothWatching.camera.teardowns,
+  // 最後の 1 人が離れても TEARDOWN せず、host も RTSP もそのまま
+  keepsRtspAfterLastLeave: results.afterAllLeft.teardownsSinceLeave === 0 && results.afterAllLeft.active === 1 && results.afterAllLeft.samePid &&
+    results.afterAllLeft.viewers === 0,
+  // カメラが落ちて戻ったら、同じ host が RTSP を張り直し (バックオフ 1→2→4 秒)、見ている人に offer し直さずにまた映る
+  reconnectsAfterCameraRestart: results.cameraDownStatus[1] === 'warn' && results.cameraBackSec < 15 && results.afterCameraRestart.samePid &&
+    results.afterCameraRestart.active === 1 && results.afterCameraRestart.cDelta > 0 && results.afterCameraRestart.offers === 1,
   // パネルを閉じても映り続ける
   keepsFlowingAfterPanelClose: results.afterPanelClosed.cDelta > 0 && results.afterPanelClosed.hostRunning,
   // ping は仕様の文字列ちょうど (DO を起こす従来の分岐に 1 回も来ない)
   keepalivePingExact: results.keepalive.constant === '{"type":"ping"}' && results.keepalive.device >= 1 && results.keepalive.legacyPings === 0,
   // service worker を止めても繋ぎ直して映る
   reconnectsAfterSwStop: results.afterSwRestart.cDelta > 0,
-  stoppedByToggle: !!results.stoppedByToggle,
-  // 更新の確認は host の版を添えてパネルに出て、確認のためだけの host は残らない
-  updateCheck: results.update?.includes('host v0.4.5') && results.afterUpdateCheck?.hostRunning === false,
+  // service worker の起き直しで host が二重に起動せず、RTSP も 2 本にならない
+  noDoubleHostAfterSwRestart: results.swRestartHosts.maxHosts === 1 && results.swRestartHosts.hosts === 1 &&
+    results.swRestartHosts.maxActive === 1 && results.swRestartHosts.active === 1,
+  // 担当カメラが変わっても RTSP は 1 本
+  oneRtspAfterCameraChange: results.afterV1.active === 1 && results.afterV1.hosts === 1,
+  // 更新の確認は配信中の host が答え (host の版をパネルに出す)、host はそのまま動き続ける
+  updateCheck: results.update?.includes(`host v${VERSION}`) && results.afterUpdateCheck.samePid && results.afterUpdateCheck.active === 1,
+  // 停止中の確認は確認のためだけに host を起こし、RTSP は張らず、host は残らない
+  updateWhileStopped: !!results.updateWhileStopped && results.afterUpdateWhileStopped.hostRunning === false &&
+    results.afterUpdateWhileStopped.newSessions === 0,
+  // RTSP は通しで同時に 1 本まで (担当カメラの変更・停止/開始・service worker の起き直しでも)
+  neverTwoRtsp: results.camera.maxActive === 1,
   // ディスクの拡張が新しくなっていたら読み込み直し、配信に戻る
   reloadsWhenUpdatedOnDisk: results.reloadedVersion === '99.0.0',
   // 読み込み直しの後はパスワード待ち (写しのカメラ id は残る)、鍵が届けば繋ぎ直す
@@ -468,7 +564,7 @@ const checks = results.error ? {} : {
   ptzCaps: results.ptzCaps?.dirs?.length === 4 && results.ptzCaps.zoom === false,
   // カメラの音: 2 人とも PCMU で受けて鳴っている。音声の SETUP は RTSP 1 本につき 1 回
   audioToAll: [results.audio.a, results.audio.b].every((x) => x.codec === 'audio/PCMU' && x.packets > 50 && x.energy > 0) &&
-    results.audio.audioSetups === 1,
+    results.audio.audioSetups === results.audio.sessions,
   // 通話: 後から押した B に替わっても繋ぎ直さず、B の声が届き、A は「他の人が話している」になる。16kHz の AAC (index 8)
   talkCaps: results.talkCaps?.speak === true,
   talkTakeover: results.talkTakeover.sessions === 1 && results.talkTakeover.framesAfterB > 3 &&
@@ -479,8 +575,8 @@ const checks = results.error ? {} : {
     results.talkReleased.rates.length === 1 && results.talkReleased.rates[0] === 8,
   talkBusy: results.talkBusy?.ok === false && results.talkBusy.busy === true,
   // 見る側からの更新の確認: host の版が caps で届き、結果は頼んだ A にも見ているだけの B にも届く
-  updateFromViewer: results.updateCaps?.host === '0.4.5' && 'extension' in results.updateCaps &&
-    [results.updateStates.a, results.updateStates.b].every((s) => s.at(-1).state === 'unsupported' && s.at(-1).current === '0.4.5'),
+  updateFromViewer: results.updateCaps?.host === VERSION && 'extension' in results.updateCaps &&
+    [results.updateStates.a, results.updateStates.b].every((s) => s.at(-1).state === 'unsupported' && s.at(-1).current === VERSION),
   ptzSteps: ['move=left', 'move=up'].every((m) => results.ptz.stats.calls.filter((c) => c.startsWith(m)).length >= 2),
   ptzOneAtATime: results.ptz.stats.maxInFlight === 1 && results.ptz.stats.unauthorized === 0,
   // A の stop で B は止まらない・B の stop の後は送らない・stop が無くても 1 秒で止まる

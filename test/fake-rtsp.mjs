@@ -2,6 +2,9 @@
 // Tapo と同じく Digest 認証を求め、SDP の sprop-parameter-sets に SPS/PPS を載せる。
 // 音声は TS-NS 系と同じ AAC 32kHz モノラル (RFC 3640 mpeg4-generic)。fixture.aacbin の AU を 32ms ごとに流す
 // (track2 を SETUP された時だけ。interleaved は track ごとに 0-1 / 2-3)。
+// stats.active / maxActive で同時に PLAY しているセッションの数を、down() / up() でカメラの再起動 (接続を切って受け口を閉じる) を真似る。
+// 本物のカメラに寄せて、映像は「生放送」: PLAY した時点の位置 (起動からの経過) から流すので、最初の IDR までは最大 2 秒 (GOP) 待つ。
+// handshakeDelayMs を渡すと DESCRIBE の応答をそれだけ遅らせる (本物の RTSP の手順にかかる時間の代わり)。
 //   import { startFakeRtsp } from './fake-rtsp.mjs'
 
 import crypto from 'node:crypto';
@@ -67,16 +70,27 @@ function rtpPayloads(nal) {
   return out;
 }
 
-export function startFakeRtsp({ host, port, user = 'admin', pass = 'secret' }) {
+export function startFakeRtsp({ host, port, user = 'admin', pass = 'secret', handshakeDelayMs = 0 }) {
+  const startedAt = Date.now();
   const frames = loadFrames();
   const aacUnits = loadAacUnits();
   const first = splitNals(frames[0].data);
   const sps = first.find((n) => (n[0] & 0x1f) === 7);
   const pps = first.find((n) => (n[0] & 0x1f) === 8);
   // sessions: 映像の SETUP の数 (= RTSP のセッション数)。audioSetups: 音声の SETUP の数
-  const stats = { sessions: 0, audioSetups: 0, playing: 0, teardowns: 0, closed: 0, authFailures: 0 };
+  // active: いま PLAY 中のセッション (TEARDOWN か切断で減る)。maxActive: その最大 (同時に 2 本張られたら 2)
+  const stats = { sessions: 0, audioSetups: 0, playing: 0, teardowns: 0, closed: 0, authFailures: 0, active: 0, maxActive: 0 };
+  const sockets = new Set();
 
   const server = net.createServer((sock) => {
+    sockets.add(sock);
+    let active = false;
+    const setActive = (on) => {
+      if (on === active) return;
+      active = on;
+      stats.active += on ? 1 : -1;
+      stats.maxActive = Math.max(stats.maxActive, stats.active);
+    };
     const nonce = crypto.randomBytes(8).toString('hex');
     let buf = Buffer.alloc(0);
     let timer = null;
@@ -162,7 +176,8 @@ export function startFakeRtsp({ host, port, user = 'admin', pass = 'secret' }) {
             `a=fmtp:96 packetization-mode=1;profile-level-id=4d001e;sprop-parameter-sets=${sprop}\r\na=control:track1\r\n` +
             `m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/32000/1\r\n` +
             `a=fmtp:97 streamtype=5;profile-level-id=15;mode=AAC-hbr;config=1288;SizeLength=13;IndexLength=3;IndexDeltaLength=3\r\na=control:track2\r\n`;
-          return reply(cseq, '200 OK', { 'Content-Type': 'application/sdp', 'Content-Base': `${uri}/` }, sdp);
+          const send = () => reply(cseq, '200 OK', { 'Content-Type': 'application/sdp', 'Content-Base': `${uri}/` }, sdp);
+          return handshakeDelayMs ? void setTimeout(send, handshakeDelayMs) : send();
         }
         case 'SETUP':
           if (uri.endsWith('track2')) {
@@ -174,12 +189,15 @@ export function startFakeRtsp({ host, port, user = 'admin', pass = 'secret' }) {
           return reply(cseq, '200 OK', { Session: `${sessionId};timeout=60`, Transport: 'RTP/AVP/TCP;unicast;interleaved=0-1' });
         case 'PLAY':
           stats.playing++;
+          setActive(true);
           reply(cseq, '200 OK', { Session: sessionId });
+          idx = Math.floor(((Date.now() - startedAt) * FPS) / 1000);
           timer = setInterval(sendFrame, 1000 / FPS);
           if (audio) audioTimer = setInterval(sendAudio, 1024 / 32);
           return;
         case 'TEARDOWN':
           stats.teardowns++;
+          setActive(false);
           clearInterval(timer);
           clearInterval(audioTimer);
           return reply(cseq, '200 OK', { Session: sessionId });
@@ -199,6 +217,8 @@ export function startFakeRtsp({ host, port, user = 'admin', pass = 'secret' }) {
     });
     sock.on('error', () => {});
     sock.on('close', () => {
+      sockets.delete(sock);
+      setActive(false);
       clearInterval(timer);
       clearInterval(audioTimer);
       stats.closed++;
@@ -206,5 +226,12 @@ export function startFakeRtsp({ host, port, user = 'admin', pass = 'secret' }) {
   });
 
   server.listen(port, host);
-  return { stats, url: `rtsp://${user}:${pass}@${host}:${port}/stream2`, close: () => server.close() };
+  // down: カメラの再起動・LAN の瞬断の代わりに、受け口を閉じて張られている接続も切る (TEARDOWN は来ない)。up: 受け口を開き直す
+  const down = () =>
+    new Promise((resolve) => {
+      server.close(() => resolve());
+      for (const s of sockets) s.destroy();
+    });
+  const up = () => new Promise((resolve) => server.listen(port, host, resolve));
+  return { stats, url: `rtsp://${user}:${pass}@${host}:${port}/stream2`, close: () => server.close(), down, up };
 }

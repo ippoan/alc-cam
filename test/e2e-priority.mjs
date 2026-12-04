@@ -2,11 +2,14 @@
 //   同じカメラを 2 台の拡張 (+ それぞれの alc-cam-host) が担当し、/cameras/mine の rank が A = 1 (主)・B = 2。
 //   1. A が配信し B は待機 (cam-room が 4011 で閉じる) 2. A を止めると B が入り直して引き継ぎ、見る人に映る
 //   3. A を戻すと A が B を 4010 で切って配信に戻り、B は待機に回る (見る人には A から offer が来て映る)
+// RTSP: 配信中の端末は見る人が居なくても host を起動して RTSP を 1 本張る。待機中の端末は host を起動せず RTSP も張らない
+// (2 台とも同じ機械なので、host のプロセスの数 = 配信中の端末の数)。
 //
 //   cargo build -p alc-cam-host && cd test && npm install && npx playwright-core install chromium && node e2e-priority.mjs
 //
 // 待機からの入り直しは storage.local の standbyRetryMs で短くする (本番は 30〜60 秒)。
 
+import { execSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,6 +37,14 @@ async function waitFor(fn, ms, label) {
     await sleep(250);
   }
 }
+
+const hostPids = () => {
+  try {
+    return execSync('pgrep -x alc-cam-host').toString().trim().split('\n').filter(Boolean);
+  } catch {
+    return [];
+  }
+};
 
 const CAM_USER = 'admin';
 const CAM_PASS = 'prio-pass';
@@ -96,6 +107,14 @@ try {
     return st?.standby ? st : null;
   }, 15_000, 'B (2 位) が待機');
   results.primary = await a.status();
+  // 見る人はまだ居ない: 1 位の host だけが RTSP を 1 本張る。2 位は待機中なので host も RTSP も無い
+  await waitFor(() => camera.stats.active === 1, 15_000, 'A が見る人なしで RTSP を張る');
+  // 待機の入り直し (開いてすぐ 4011) を何度か挟んでも、2 位は host を起動しない
+  let maxHostsStandby = 0;
+  const watch = setInterval(() => (maxHostsStandby = Math.max(maxHostsStandby, hostPids().length)), 100);
+  await sleep(STANDBY_RETRY_MS * 4);
+  clearInterval(watch);
+  results.idleStandby = { hosts: hostPids().length, maxHostsStandby, active: camera.stats.active, sessions: camera.stats.sessions };
 
   // 見る人 (A から映る)
   const viewer = await viewerBrowser.newPage();
@@ -111,7 +130,8 @@ try {
   results.standbyRetries = signaling.log.filter((l) => l === 'device standby (rank 2)').length;
   results.offersWhileStandby = await offers();
 
-  // 1 位が落ちる (停止) → 2 位が入り直して引き継ぐ
+  // 1 位が落ちる (停止) → 1 位は TEARDOWN、2 位が入り直して引き継ぐ (2 位が RTSP を張る)
+  const teardownsBeforeStop = camera.stats.teardowns;
   await a.send({ type: 'cam_control', action: 'stop' });
   await waitFor(() => signaling.deviceTokens.some((d) => d.token === TOKEN_B && d.rank === 2), 15_000, 'B が引き継いで入る');
   results.viewB = await flowsAfter(2, 15, 'B の映像');
@@ -119,6 +139,8 @@ try {
     const st = await b.status();
     return !st.standby && st.signal[0] === '接続済み' ? st : null;
   }, 10_000, 'B の状態が配信中');
+  await waitFor(() => camera.stats.active === 1 && hostPids().length === 1, 15_000, 'B だけが RTSP を張る');
+  results.afterTakeover = { teardowns: camera.stats.teardowns - teardownsBeforeStop, active: camera.stats.active, hosts: hostPids().length };
 
   // 1 位が戻る → B を 4010 で切って A に戻る
   const joinsA = signaling.deviceTokens.filter((d) => d.token === TOKEN_A).length;
@@ -130,10 +152,15 @@ try {
     return st?.standby && st.signal[0].includes('交代') ? st : null;
   }, 10_000, 'B が待機に戻る');
   results.primaryAgain = await a.status();
+  // 待機に戻った 2 位は host を止めて TEARDOWN (同じ機械で動く host は 1 位のものだけ)
+  await waitFor(() => camera.stats.active === 1 && hostPids().length === 1, 15_000, '待機に戻った B が RTSP を閉じる');
+  await sleep(STANDBY_RETRY_MS * 2);
+  results.afterBack = { active: camera.stats.active, hosts: hostPids().length, teardowns: camera.stats.teardowns };
   results.signaling = signaling.log;
 } catch (e) {
   results.error = String(e);
 } finally {
+  results.camera = { ...camera.stats };
   await a?.ctx.close();
   await b?.ctx.close();
   await viewerBrowser.close();
@@ -144,6 +171,12 @@ try {
 console.log(JSON.stringify(results, null, 1));
 const checks = results.error ? {} : {
   // 1 位が配信、2 位は待機 (状態に順位と待機が出る)
+  // 配信中の 1 位は見る人が居なくても RTSP を 1 本張り、待機中の 2 位は host も RTSP も持たない
+  standbyHoldsNoRtsp: results.idleStandby.hosts === 1 && results.idleStandby.maxHostsStandby === 1 && results.idleStandby.active === 1 &&
+    results.idleStandby.sessions === 1,
+  // 1 位を止めると 1 位は TEARDOWN し、引き継いだ 2 位が張る。1 位が戻ると 2 位は TEARDOWN して待機。RTSP は同時に 1 本まで
+  rtspFollowsPrimary: results.afterTakeover.teardowns >= 1 && results.afterTakeover.active === 1 && results.afterTakeover.hosts === 1 &&
+    results.afterBack.active === 1 && results.afterBack.hosts === 1 && results.afterBack.teardowns >= 2 && results.camera.maxActive === 1,
   primaryStreams: results.primary.rank === 1 && results.primary.standby === false && results.primary.signal[0] === '接続済み',
   secondStandsBy: results.standby.rank === 2 && results.standby.standby === true && results.standby.signal[0].startsWith('待機中 (上位の端末が配信中)'),
   viewsPrimary: results.viewA.framesDecoded > 15,
