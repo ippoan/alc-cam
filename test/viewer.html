@@ -11,7 +11,7 @@
   const params = new URLSearchParams(location.search);
   const ws = new WebSocket(`ws://${location.host}/cam-room/${params.get('site') ?? 'test-site'}?role=admin`);
   const video = document.getElementById('v');
-  window.camState = { ws: 'connecting', pc: 'new', offers: 0, ptz: { caps: null, results: [] }, talk: { caps: null, states: [], results: [] }, audio: {}, update: { caps: null, states: [] } };
+  window.camState = { ws: 'connecting', pc: 'new', offers: 0, ptz: { caps: null, results: [] }, talk: { caps: null, states: [], results: [] }, audio: {}, update: { caps: null, states: [] }, capsSeen: [] };
   // 首振り (データチャネル ptz)。e2e が ptzSend({action, dir, preset}) で押す
   let ptzChannel = null;
   window.ptzSend = (m) => ptzChannel?.readyState === 'open' && (ptzChannel.send(JSON.stringify({ type: 'ptz', ...m })), true);
@@ -31,6 +31,10 @@
   // stop を送らずに止める (閉じた・届かなかった) こともできるように
   // 自己更新の確認を頼む (alc-app の更新ボタンと同じ)
   window.updateCheck = () => ptzChannel?.readyState === 'open' && (ptzChannel.send(JSON.stringify({ type: 'update', action: 'check' })), true);
+  // caps の送り直しを頼む (alc-app がチャネルの開いた後に送る hello と同じ)
+  window.hello = () => ptzChannel?.readyState === 'open' && (ptzChannel.send(JSON.stringify({ type: 'hello' })), true);
+  // cam-room には居たまま PeerConnection だけ閉じる (見る側のつなぎ直し・タブの凍結で peer_left が来ない形)
+  window.closePc = () => pc?.close();
   window.talkRelease = async (sendStop = true) => {
     clearInterval(talkTimer);
     await audioSender()?.replaceTrack(null);
@@ -76,6 +80,7 @@
       ptzChannel = e.channel;
       e.channel.onmessage = (m) => {
         const msg = JSON.parse(m.data);
+        if (msg.event === 'caps') camState.capsSeen.push(msg.type);
         if (msg.type === 'update') {
           if (msg.event === 'caps') camState.update.caps = msg;
           else camState.update.states.push(msg);

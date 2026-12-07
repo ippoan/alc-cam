@@ -3,6 +3,7 @@
 //! 音声は PCMU (8kHz) の sendrecv を 1 本: カメラのマイクを全員へ、話している人の声をカメラのスピーカーへ (`talk.rs`)。
 //! 映像と同じ stream id にするので、古い見る側 (`event.streams[0]` を video に付けるだけ) も映像はそのまま出る。
 //! 首振り・通話・自己更新の合図用にデータチャネル `ptz` を 1 本だけ offer に足す (中身は JSON 文字列。`ptz.rs` / `talk.rs` / `remote.rs`)。
+//! チャネルが開いたら `caps` を 3 通送る。見る側の `{"type":"hello"}` でも送り直す (取りこぼしの取り戻し、0.4.7〜)。
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,7 +23,8 @@ use crate::{ptz, stun, talk};
 /// 見る人の声の溜め置きの上限 (20ms × 50 = 1 秒)。main が毎巡引き取るので普通は溜まらない
 const MAX_MIC: usize = 50;
 
-/// answer が来てから繋がるまでの猶予
+/// answer が来てから繋がるまでの猶予。offer を出してから answer が来るまでも同じだけ待つ
+/// (見る側が answer を返す前に居なくなり、cam-room の `peer_left` も来ないと、待ち続けて見る人の数に残るため)
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Viewer {
@@ -40,6 +42,7 @@ pub struct Viewer {
     /// 見る人の声 (PCMU のペイロード)。main が `take_mic` で引き取る
     mic: Vec<Vec<u8>>,
     pending: Option<SdpPendingOffer>,
+    offered_at: Instant,
     answered_at: Option<Instant>,
     connected: bool,
     /// データチャネル `ptz` (開いてから)
@@ -88,6 +91,7 @@ impl Viewer {
             audio_ts: 0,
             mic: Vec::new(),
             pending: Some(pending),
+            offered_at: Instant::now(),
             answered_at: None,
             connected: false,
             ptz: None,
@@ -126,15 +130,15 @@ impl Viewer {
                 }
                 Output::Event(Event::Connected) => {
                     self.connected = true;
-                    out(Out::Peer { viewer_id: self.id.clone(), ok: true, message: "接続 (P2P)".into() });
+                    out(Out::Peer { viewer_id: self.id.clone(), ok: true, message: "接続 (P2P)".into(), closed: false });
                 }
                 Output::Event(Event::IceConnectionStateChange(IceConnectionState::Disconnected)) => return Ok(false),
+                // 見る側が PeerConnection を閉じた (DTLS の close_notify・SCTP が切れた)。この後 ICE の Disconnected は来ない
+                Output::Event(Event::Closed) => return Ok(false),
                 Output::Event(Event::ChannelOpen(id, label)) if label == "ptz" => {
                     self.ptz = Some(id);
-                    self.send_ptz(&ptz::caps());
-                    self.send_ptz(&talk::caps());
                     let caps = self.update_caps.clone();
-                    self.send_ptz(&caps);
+                    self.send_caps(&caps);
                 }
                 Output::Event(Event::MediaData(d)) if d.mid == self.audio_mid && d.params.spec().codec == Codec::PCMU => {
                     if self.mic.len() < MAX_MIC {
@@ -148,8 +152,14 @@ impl Viewer {
                 Output::Event(_) => {}
             }
         };
+        if !self.rtc.is_alive() {
+            return Ok(false);
+        }
         if !self.connected && self.answered_at.is_some_and(|t| t.elapsed() > CONNECT_TIMEOUT) {
             return Err("見る側と繋がりませんでした (NAT 越えに失敗した可能性)".into());
+        }
+        if self.pending.is_some() && self.offered_at.elapsed() > CONNECT_TIMEOUT {
+            return Err("見る側から answer が来ませんでした".into());
         }
 
         let now = Instant::now();
@@ -180,6 +190,13 @@ impl Viewer {
 
     pub fn take_ptz(&mut self) -> Vec<String> {
         std::mem::take(&mut self.inbox)
+    }
+
+    /// `caps` 3 通 (首振り・通話・自己更新) を送る。チャネルが開いた時と `hello` を受けた時
+    pub fn send_caps(&mut self, update_caps: &str) {
+        for text in caps(update_caps) {
+            self.send_ptz(&text);
+        }
     }
 
     /// データチャネル `ptz` へ 1 通 (開いていなければ捨てる)
@@ -234,6 +251,17 @@ impl Drop for Viewer {
     }
 }
 
+/// チャネルが開いた時と `hello` を受けた時に送る `caps` (首振り → 通話 → 自己更新の順)
+fn caps(update_caps: &str) -> [String; 3] {
+    [ptz::caps(), talk::caps(), update_caps.to_string()]
+}
+
+/// 見る側からの `{"type":"hello"}` なら true (caps の送り直しの頼み。他の欄は見ない)
+pub fn is_hello(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return false };
+    v.get("type").and_then(Value::as_str) == Some("hello")
+}
+
 fn resolve(hostport: &str) -> Option<SocketAddr> {
     hostport.to_socket_addrs().ok()?.find(SocketAddr::is_ipv4)
 }
@@ -260,4 +288,31 @@ fn txid() -> [u8; 12] {
     let mut id = [0u8; 12];
     id.copy_from_slice(&n.to_le_bytes()[..12]);
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hello_only() {
+        assert!(is_hello(r#"{"type":"hello"}"#));
+        assert!(is_hello(r#"{"type":"hello","v":1}"#));
+        assert!(!is_hello(r#"{"type":"ptz","action":"hello"}"#));
+        assert!(!is_hello(r#"{"type":"update","action":"check"}"#));
+        assert!(!is_hello("hello"));
+        // hello は首振り・通話・自己更新のどれとしても読まれない (main がそれぞれに渡しても何も起きない)
+        assert_eq!(ptz::parse(r#"{"type":"hello"}"#), None);
+        assert_eq!(talk::parse(r#"{"type":"hello"}"#), None);
+        assert!(!crate::remote::is_check(r#"{"type":"hello"}"#));
+    }
+
+    #[test]
+    fn caps_are_ptz_talk_update() {
+        let update = crate::remote::caps("0.4.7", Some("0.4.7"));
+        let sent: Vec<Value> = caps(&update).iter().map(|t| serde_json::from_str(t).unwrap()).collect();
+        let kinds: Vec<(&str, &str)> = sent.iter().map(|v| (v["type"].as_str().unwrap(), v["event"].as_str().unwrap())).collect();
+        assert_eq!(kinds, [("ptz", "caps"), ("talk", "caps"), ("update", "caps")]);
+        assert_eq!(sent[2]["host"], "0.4.7");
+    }
 }

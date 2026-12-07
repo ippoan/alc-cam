@@ -247,9 +247,14 @@ class Relay {
         report({ camera: [msg.message, msg.ok ? 'ok' : 'warn'] });
         break;
       case 'peer': {
-        const v = this.viewers.get(msg.viewer_id ?? '');
+        const id = msg.viewer_id ?? '';
+        const v = this.viewers.get(id);
         if (!v) return;
-        Object.assign(v, { ok: msg.ok, message: msg.message });
+        // host がその人の PeerConnection を畳んだ (切れた・繋がらなかった、0.4.7〜)。cam-room の peer_left が来ない
+        // (見る側が PeerConnection だけ閉じた・WebSocket が黙って切れた) ままでも見る人の数に残さない。
+        // 同じ人が入り直せば peer_joined でまた足す
+        if (msg.closed) this.viewers.delete(id);
+        else Object.assign(v, { ok: msg.ok, message: msg.message });
         this.renderViewers();
         break;
       }

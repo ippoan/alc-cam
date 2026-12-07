@@ -14,6 +14,8 @@
 //! 見る側の「押して話す」は同じデータチャネルの `talk` で届き (`cam_audio::Floor` が 1 人に絞る)、
 //! その人の声を `talk::Talk` がカメラのスピーカー (`audio/transmit.cgi`) へ送る。
 //!
+//! 見る側は同じデータチャネルの `{"type":"hello"}` で `caps` (首振り・通話・自己更新) の送り直しを頼める (0.4.7〜)。
+//!
 //! 自己更新は拡張の update_check のほか、見る側からも同じデータチャネルの `update` で頼める (`remote`)。
 //! 経過・結果は拡張と見る人全員へ返す。
 //!
@@ -152,23 +154,24 @@ fn main() {
             Some(Ok(In::Start { viewer_id })) => match &config {
                 None => out(Out::Log { message: "config より先に start が来ました".into() }),
                 Some(_) if !hub.contains(&viewer_id) && hub.len() >= MAX_VIEWERS => {
-                    out(Out::Log { message: format!("見る人が上限 ({MAX_VIEWERS}) なので {viewer_id} は断ります") })
+                    let message = format!("見る人が上限 ({MAX_VIEWERS}) なので断りました");
+                    out(Out::Peer { viewer_id, ok: false, message, closed: true })
                 }
                 Some((rtsp_url, stun)) => match Viewer::new(&viewer_id, rtsp_url, stun, update_caps.clone()) {
                     Ok((v, sdp)) => {
                         // 同じ viewer_id の入り直しなら前の分は畳まれる
                         let _ = hub.insert(&viewer_id, v);
                         out(Out::SdpOffer { viewer_id: viewer_id.clone(), sdp });
-                        out(Out::Peer { viewer_id, ok: false, message: "offer を送信、answer 待ち".into() });
+                        out(Out::Peer { viewer_id, ok: false, message: "offer を送信、answer 待ち".into(), closed: false });
                     }
-                    Err(message) => out(Out::Peer { viewer_id, ok: false, message }),
+                    Err(message) => out(Out::Peer { viewer_id, ok: false, message, closed: true }),
                 },
             },
             Some(Ok(In::Stop { viewer_id })) => {
                 ptz_ctl.forget(&viewer_id);
                 changes.extend(floor.forget(&viewer_id));
                 if hub.remove(&viewer_id).is_some() {
-                    out(Out::Peer { viewer_id, ok: false, message: "見る人が離れました".into() });
+                    out(Out::Peer { viewer_id, ok: false, message: "見る人が離れました".into(), closed: true });
                 }
             }
             Some(Ok(In::SdpAnswer { viewer_id, sdp })) => match hub.get_mut(&viewer_id) {
@@ -176,7 +179,7 @@ fn main() {
                 Some(v) => {
                     if let Err(message) = v.accept_answer(&sdp) {
                         hub.remove(&viewer_id);
-                        out(Out::Peer { viewer_id, ok: false, message });
+                        out(Out::Peer { viewer_id, ok: false, message, closed: true });
                     }
                 }
             },
@@ -224,7 +227,7 @@ fn main() {
                         let f = Frame { key, ts: (timestamp_us * 0.09) as u64, data: data.into() };
                         for (viewer_id, _, message) in hub.on_frame(f) {
                             changes.extend(floor.forget(&viewer_id));
-                            out(Out::Peer { viewer_id, ok: false, message });
+                            out(Out::Peer { viewer_id, ok: false, message, closed: true });
                         }
                     }
                     Ok(Cam::AudioTrack(track)) => {
@@ -264,11 +267,11 @@ fn main() {
                 };
                 hub.remove(&viewer_id);
                 changes.extend(floor.forget(&viewer_id));
-                out(Out::Peer { viewer_id, ok: false, message });
+                out(Out::Peer { viewer_id, ok: false, message, closed: true });
             }
             for (viewer_id, _, message) in hub.flush_connected() {
                 changes.extend(floor.forget(&viewer_id));
-                out(Out::Peer { viewer_id, ok: false, message });
+                out(Out::Peer { viewer_id, ok: false, message, closed: true });
             }
         }
 
@@ -284,6 +287,11 @@ fn main() {
                 mic.into_iter().for_each(|p| t.send(p));
             }
             for text in v.take_ptz() {
+                // 見る側が caps を取りこぼした (チャネルが遅れて開いた等): その人にだけ送り直す
+                if peer::is_hello(&text) {
+                    v.send_caps(&update_caps);
+                    continue;
+                }
                 if remote::is_check(&text) {
                     remote_check = true;
                     continue;

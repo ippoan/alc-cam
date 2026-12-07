@@ -47,8 +47,9 @@ pub enum Out {
     SdpOffer { viewer_id: String, sdp: String },
     /// カメラ (RTSP は 1 本) の状態
     Camera { ok: bool, message: String },
-    /// 見る人ごとの接続の状態
-    Peer { viewer_id: String, ok: bool, message: String },
+    /// 見る人ごとの接続の状態。`closed`: host がその人の PeerConnection を畳んだ (切れた・繋がらなかった・離れた)。
+    /// 拡張は見る人の一覧から外す (0.4.7〜。cam-room の `peer_left` が来ないまま切れた人を数え続けないため)
+    Peer { viewer_id: String, ok: bool, message: String, closed: bool },
     Log { message: String },
     /// 自己更新の状況。`state` は checking / latest / installed / deferred / failed / unsupported (checking 以外で終わり)。
     /// `extension_deferred`: 新しい拡張を見る人が居なくなるまで待たせた (拡張は少し後に確認し直す。0.4.5〜)
@@ -123,5 +124,9 @@ mod tests {
         let m = Out::Update { state: "installed", current: "0.3.0", latest: Some("0.3.1".into()), message: String::new(), extension_deferred: true };
         write(&mut out, &m).unwrap();
         assert_eq!(&out[4..], br#"{"type":"update","state":"installed","current":"0.3.0","latest":"0.3.1","message":"","extension_deferred":true}"#);
+
+        let mut out = Vec::new();
+        write(&mut out, &Out::Peer { viewer_id: "v1".into(), ok: false, message: "x".into(), closed: true }).unwrap();
+        assert_eq!(&out[4..], br#"{"type":"peer","viewer_id":"v1","ok":false,"message":"x","closed":true}"#);
     }
 }

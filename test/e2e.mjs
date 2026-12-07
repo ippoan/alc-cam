@@ -294,6 +294,24 @@ try {
     b: await waitFor(async () => { const s = await b.evaluate(() => window.camState.update.states); return s.length ? s : null; }, 10_000, 'B に更新の結果'),
   };
 
+  // caps の送り直し: hello を送ると、チャネルが開いた時と同じ caps 3 通がその人にだけもう一度届く
+  const capsSeen = (page) => page.evaluate(() => window.camState.capsSeen);
+  const capsBeforeHello = { a: await capsSeen(a), b: await capsSeen(b) };
+  await a.evaluate(() => window.hello());
+  results.hello = {
+    before: capsBeforeHello,
+    a: await waitFor(async () => ((await capsSeen(a)).length >= capsBeforeHello.a.length + 3 ? capsSeen(a) : null), 10_000, 'hello で caps が届く'),
+    b: await (sleep(500).then(() => capsSeen(b))),
+  };
+
+  // A が cam-room に居たまま PeerConnection だけ閉じる (peer_left は来ない): host が畳み、拡張の見る人の数からも外れる
+  results.viewersBeforeClosePc = (await swStatus()).viewers.length;
+  await a.evaluate(() => window.closePc());
+  results.viewersAfterClosePc = await waitFor(async () => {
+    const n = (await swStatus()).viewers.length;
+    return n === 1 ? { viewers: n, bDelta: await stillFlowing(b) } : null;
+  }, 15_000, 'PeerConnection を閉じた人が見る人の数から外れる');
+
   // A が離れても B は流れ続け、カメラは畳まない
   await a.close();
   await sleep(1000);
@@ -529,6 +547,12 @@ const checks = results.error ? {} : {
   fastFirstFrame: [results.firstFrameA, results.firstFrameC].every((f) => f.fromJoinMs < 1000),
   // 2 人同時でも RTSP は 1 本 (見る人のために張り直さない)、A も流れ続けている
   oneRtspForTwo: results.bothWatching.camera.active === 1 && results.bothWatching.newSessions === 0 && results.bothWatching.aDelta > 0,
+  // hello で caps 3 通 (ptz・talk・update) が頼んだ人にだけもう一度届く
+  capsOnHello: results.hello.before.a.length === 3 &&
+    JSON.stringify(results.hello.a.slice(3)) === JSON.stringify(['ptz', 'talk', 'update']) &&
+    results.hello.b.length === results.hello.before.b.length,
+  // cam-room に居たまま PeerConnection を閉じた人は、peer_left が無くても見る人の数から外れる。B はそのまま流れる
+  closedPcLeavesCount: results.viewersBeforeClosePc === 2 && results.viewersAfterClosePc.viewers === 1 && results.viewersAfterClosePc.bDelta > 0,
   // 片方が離れてももう片方は流れ、カメラは畳まない
   otherKeepsFlowing: results.afterALeft.bDelta > 0 && results.afterALeft.camera.teardowns === results.bothWatching.camera.teardowns,
   // 最後の 1 人が離れても TEARDOWN せず、host も RTSP もそのまま
