@@ -6,11 +6,12 @@
 //!      同じフォルダに `.new-<pid>` で書き、実行中の exe を `.old` へ rename してから `.new-<pid>` を exe へ rename する
 //!      (Windows は実行中の exe を消せないが rename はできる)。新版は次の起動から。`.old` は次の起動で消す。
 //!      配信中の host は見る人が居なくても起動したままなので、入れ替えたら見る人が居ないときに自分から終わり
-//!      (`should_restart`、拡張へ `restart`)、拡張が起動し直して新版になる
+//!      (`Plan::should_restart`、拡張へ `restart`)、拡張が起動し直して新版になる。force なら見る人を待たない
 //!   3. 拡張: exe の隣の `extension\` (拠点で chrome://extensions から読み込んだフォルダ) の manifest.json より
 //!      新しければ、`alc-cam-extension.zip` を落として SHA256 を確かめ、`extension.new-<pid>` に展開し、
 //!      manifest の版と key (= 拡張 ID) を確かめてから `extension` と rename で入れ替える。
-//!      見る人が居る間は入れ替えない (拡張の再読み込みで配信が切れるので、次の確認に回す)。
+//!      見る人が居る間は入れ替えない (拡張の再読み込みで配信が切れるので後回しにし、見る人が 0 人になった巡で
+//!      確認し直して入れる: `Plan`)。見る側の `force` (強制で切り替える) は見る人が居ても入れ替える。
 //!      入れ替えたら拡張がディスクの manifest の版の違いに気づいて `chrome.runtime.reload()` する
 //!
 //! どこで失敗しても今の版のまま (2 つ目の rename が失敗したら 1 つ目を戻す)。
@@ -114,7 +115,7 @@ pub fn ext_dir(exe: &Path) -> PathBuf {
     exe.with_file_name("extension")
 }
 
-/// 確認して、新しければ host と拡張を入れ替える。`busy` は見る人が居るか (拡張の入れ替えを延ばす)
+/// 確認して、新しければ host と拡張を入れ替える。`busy` は見る人が居るか (拡張の入れ替えを延ばす。force なら常に false を渡す)
 pub fn check(fetch: &impl Fetch, current: &str, exe: &Path, busy: &dyn Fn() -> bool) -> Result<Outcome, String> {
     check_with(fetch, current, exe, busy, &rename)
 }
@@ -284,22 +285,80 @@ pub fn cleanup(exe: &Path) {
     }
 }
 
-/// 入れ替えた exe で起動し直すときか。見る人が 1 人でも居れば待つ (映像を切らない)。
-/// config の無い host (確認のためだけに起動された) は拡張がすぐ切るので起動し直さない
-pub fn should_restart(host_installed: bool, viewers: usize, relaying: bool) -> bool {
-    host_installed && viewers == 0 && relaying
+/// 自己更新の段取り (main の巡が持つ)。確認は 1 本ずつ (確認中に重ねて来たものは force も捨てる)。
+///
+/// - 拡張を後回し (`Part::Deferred`) にしたら覚えておき、見る人が 0 人になった巡で確認し直して入れ替える (0.4.9〜。
+///   0.4.8 までは拡張の 2 分後の確認し直しだけで、そのとき見る人が居ればまた後回しになり、見る人が絶えない拠点では
+///   入れ替わらなかった。Refs ippoan/alc-app#837)
+/// - 起動した時点でディスクの拡張が自分より古ければ (前の host が exe だけ入れ替えて起動し直した)、同じく待ちにする
+/// - `force` (見る側の「強制で切り替える」) は見る人が居ても拡張を入れ替え、exe も見る人を待たずに起動し直す
+#[derive(Debug, Default)]
+pub struct Plan {
+    /// 確認中なら Some(force)
+    running: Option<bool>,
+    /// 拡張を後回しにしている (見る人が 0 人になったら確認し直す)
+    ext_waiting: bool,
+    /// exe を入れ替えた (起動し直せば新しい版)
+    host_installed: bool,
+    /// 入れ替えた確認が force だった (見る人を待たずに起動し直す)
+    forced: bool,
 }
 
-/// 拡張へ返す `update` の state と文言
-pub fn summarize(o: &Outcome) -> (&'static str, String) {
+impl Plan {
+    /// `extension` はディスクの拡張の版 (`extension_version`)
+    pub fn new(host: &str, extension: Option<&str>) -> Self {
+        Self { ext_waiting: extension.is_some_and(|e| is_newer(e, host)), ..Self::default() }
+    }
+
+    /// 頼まれた確認 (拡張の update_check・見る側の update)。始めるなら Some(force)
+    pub fn request(&mut self, force: bool) -> Option<bool> {
+        if self.running.is_some() {
+            return None;
+        }
+        self.running = Some(force);
+        Some(force)
+    }
+
+    /// 毎巡。後回しの拡張があり、見る人が 0 人で確認中でなければ確認し直す (始めるなら true)
+    pub fn on_idle(&mut self, viewers: usize) -> bool {
+        if !self.ext_waiting || viewers > 0 || self.running.is_some() {
+            return false;
+        }
+        self.running = Some(false);
+        true
+    }
+
+    /// 確認が終わった (`None` は版の情報も読めなかった・Windows 以外)
+    pub fn finished(&mut self, outcome: Option<&Outcome>) {
+        let force = self.running.take().unwrap_or(false);
+        // 失敗・最新・入れた: どれも待ちは終わり (失敗を見る人 0 人のたびに繰り返さない)
+        self.ext_waiting = outcome.is_some_and(|o| o.extension == Part::Deferred);
+        if outcome.is_some_and(|o| o.host == Part::Installed) {
+            self.host_installed = true;
+            self.forced |= force;
+        }
+    }
+
+    /// 入れ替えた exe で起動し直すときか。見る人が 1 人でも居れば待つ (映像を切らない。force なら待たない)。
+    /// 拡張の入れ替え待ちがあれば、見る人 0 人の確認し直しを先に済ませる (起動し直すと拡張の待ちを持ち越せないため。
+    /// 持ち越せなくても次の host は起動時に拡張の版で気づく)。確認中も待つ。
+    /// config の無い host (確認のためだけに起動された) は拡張がすぐ切るので起動し直さない
+    pub fn should_restart(&self, viewers: usize, relaying: bool) -> bool {
+        self.host_installed && relaying && self.running.is_none() && (self.forced || (viewers == 0 && !self.ext_waiting))
+    }
+}
+
+/// 拡張へ返す `update` の state と文言。`force` は見る人を待たずに入れ替えた確認
+pub fn summarize(o: &Outcome, force: bool) -> (&'static str, String) {
     let v = &o.latest;
     let mut notes = Vec::new();
     for (what, part) in [("host", &o.host), ("拡張", &o.extension)] {
         match part {
             Part::Failed(e) => notes.push(e.clone()),
+            Part::Installed if what == "host" && force => notes.push(format!("host を v{v} にしました (今すぐ起動し直します)")),
             Part::Installed if what == "host" => notes.push(format!("host を v{v} にしました (見る人が居ないときに起動し直します)")),
             Part::Installed => notes.push(format!("拡張を v{v} にしました (再読み込みします)")),
-            Part::Deferred => notes.push(format!("拡張の v{v} は見る人が居なくなってから入れます")),
+            Part::Deferred => notes.push(format!("拡張の v{v} は見る人が居なくなったら入れます")),
             Part::Missing => notes.push("拡張が host の隣の extension フォルダに無いので、拡張は更新しません".into()),
             Part::UpToDate => {}
         }
@@ -449,14 +508,106 @@ mod tests {
     const IDLE: &dyn Fn() -> bool = &|| false;
     const BUSY: &dyn Fn() -> bool = &|| true;
 
+    fn done(host: Part, extension: Part) -> Outcome {
+        Outcome { latest: "0.3.1".into(), host, extension }
+    }
+
     #[test]
     fn restarts_only_when_nobody_watches() {
-        assert!(should_restart(true, 0, true));
-        // 見る人が居る間は待つ
-        assert!(!should_restart(true, 1, true));
-        // 入れ替えていない・確認のためだけの host
-        assert!(!should_restart(false, 0, true));
-        assert!(!should_restart(true, 0, false));
+        let mut p = Plan::default();
+        assert_eq!(p.request(false), Some(false));
+        // 確認中に重ねて来たものは捨てる
+        assert_eq!(p.request(true), None);
+        assert!(!p.should_restart(0, true));
+        p.finished(Some(&done(Part::Installed, Part::UpToDate)));
+        assert!(p.should_restart(0, true));
+        // 見る人が居る間は待つ・確認のためだけの host は起動し直さない
+        assert!(!p.should_restart(1, true));
+        assert!(!p.should_restart(0, false));
+        // 入れ替えていない
+        let mut p = Plan::default();
+        p.request(false);
+        p.finished(Some(&done(Part::UpToDate, Part::UpToDate)));
+        assert!(!p.should_restart(0, true));
+        p.request(false);
+        p.finished(None);
+        assert!(!p.should_restart(0, true));
+    }
+
+    #[test]
+    fn deferred_extension_is_rechecked_when_nobody_watches() {
+        let (d, exe) = site("idle");
+        let fake = Fake::new("0.3.1", b"v0.3.1", &new_ext("0.3.1"));
+        let mut p = Plan::new("0.3.0", extension_version(&exe).as_deref());
+        assert!(!p.on_idle(0), "拡張は host と同じ版");
+
+        // 見る人が居るので拡張は後回し。exe は入れ替えたが、起動し直すのは拡張を入れてから
+        assert_eq!(p.request(false), Some(false));
+        let o = check(&fake, "0.3.0", &exe, BUSY).unwrap();
+        assert_eq!((&o.host, &o.extension), (&Part::Installed, &Part::Deferred));
+        p.finished(Some(&o));
+        assert!(!p.on_idle(1), "まだ見ている");
+        assert!(!p.should_restart(0, true), "拡張の確認し直しが先");
+
+        // 0 人になった巡で 1 回だけ確認し直す (確認中に重ねない)
+        assert!(p.on_idle(0));
+        assert!(!p.on_idle(0));
+        assert_eq!(p.request(false), None);
+        assert!(!p.should_restart(0, true), "確認中");
+        let o = check(&fake, "0.3.0", &exe, IDLE).unwrap();
+        assert_eq!(o.extension, Part::Installed);
+        assert_eq!(fs::read_to_string(d.join("extension/background.js")).unwrap(), "new");
+        p.finished(Some(&o));
+        assert!(!p.on_idle(0), "入れたら待ちは終わり");
+        assert!(p.should_restart(0, true));
+    }
+
+    #[test]
+    fn recheck_that_meets_a_viewer_waits_again_and_failure_ends_waiting() {
+        let mut p = Plan::default();
+        p.request(false);
+        p.finished(Some(&done(Part::UpToDate, Part::Deferred)));
+        assert!(p.on_idle(0));
+        // 確認の間に見る人が来た: また待ち
+        p.finished(Some(&done(Part::UpToDate, Part::Deferred)));
+        assert!(!p.on_idle(1));
+        assert!(p.on_idle(0));
+        // 失敗したら 0 人のたびに繰り返さない
+        p.finished(Some(&done(Part::UpToDate, Part::Failed("x".into()))));
+        assert!(!p.on_idle(0));
+        p.request(false);
+        p.finished(Some(&done(Part::UpToDate, Part::Deferred)));
+        p.request(false);
+        p.finished(None);
+        assert!(!p.on_idle(0));
+    }
+
+    #[test]
+    fn new_host_notices_older_extension_on_start() {
+        // 前の host が exe だけ入れ替えて起動し直した (拡張は後回しのまま)
+        let mut p = Plan::new("0.3.1", Some("0.3.0"));
+        assert!(!p.on_idle(1));
+        assert!(p.on_idle(0));
+        assert!(!Plan::new("0.3.1", Some("0.3.1")).on_idle(0));
+        assert!(!Plan::new("0.3.1", None).on_idle(0));
+    }
+
+    #[test]
+    fn force_replaces_both_while_watched() {
+        let (d, exe) = site("force");
+        let fake = Fake::new("0.3.1", b"v0.3.1", &new_ext("0.3.1"));
+        let mut p = Plan::default();
+        assert_eq!(p.request(true), Some(true));
+        // force の確認は見る人を数えない (main は busy に常に false を渡す)
+        let o = check(&fake, "0.3.0", &exe, IDLE).unwrap();
+        assert_eq!((&o.host, &o.extension), (&Part::Installed, &Part::Installed));
+        assert!(summarize(&o, true).1.contains("今すぐ起動し直します"));
+        assert_eq!(fs::read_to_string(d.join("extension/background.js")).unwrap(), "new");
+        p.finished(Some(&o));
+        // 見る人が居ても起動し直す
+        assert!(p.should_restart(2, true));
+        assert!(!p.should_restart(2, false));
+        assert!(!p.on_idle(0));
     }
 
     #[test]
@@ -499,7 +650,7 @@ mod tests {
         let fake = Fake::new("0.3.1", b"v0.3.1", &new_ext("0.3.1"));
         let o = check(&fake, "0.3.0", &exe, IDLE).unwrap();
         assert_eq!(o, Outcome { latest: "0.3.1".into(), host: Part::Installed, extension: Part::Installed });
-        assert_eq!(summarize(&o).0, "installed");
+        assert_eq!(summarize(&o, false).0, "installed");
         assert_eq!(fs::read(&exe).unwrap(), b"v0.3.1");
         assert_eq!(fs::read_to_string(d.join("extension/background.js")).unwrap(), "new");
         assert_eq!(fs::read_to_string(d.join("extension/lib/host.js")).unwrap(), "x");
@@ -525,7 +676,7 @@ mod tests {
         let o = check(&fake, "0.3.0", &exe, BUSY).unwrap();
         // host は入れ替える (次の起動から)。拡張は落としもしない
         assert_eq!((&o.host, &o.extension), (&Part::Installed, &Part::Deferred));
-        assert_eq!(summarize(&o).0, "installed");
+        assert_eq!(summarize(&o, false).0, "installed");
         assert!(!fake.asked.borrow().iter().any(|u| u.ends_with(".zip")));
         assert_eq!(fs::read_to_string(d.join("extension/background.js")).unwrap(), "old");
 
@@ -537,7 +688,7 @@ mod tests {
 
         // host が既に新しく、拡張だけ待ち
         let o = check(&fake, "0.3.1", &exe, BUSY).unwrap();
-        assert_eq!(summarize(&o).0, "deferred");
+        assert_eq!(summarize(&o, false).0, "deferred");
     }
 
     #[test]
@@ -547,7 +698,7 @@ mod tests {
         let o = check(&fake, "0.3.0", &exe, IDLE).unwrap();
         assert!(matches!(&o.host, Part::Failed(e) if e.contains("SHA256")));
         assert!(matches!(&o.extension, Part::Failed(e) if e.contains("SHA256")));
-        assert_eq!(summarize(&o).0, "failed");
+        assert_eq!(summarize(&o, false).0, "failed");
         assert_eq!(fs::read(&exe).unwrap(), b"v0.3.0");
         assert_eq!(fs::read_to_string(d.join("extension/background.js")).unwrap(), "old");
         assert_eq!(names(&d), ["alc-cam-host.exe", "extension"]);
@@ -580,7 +731,7 @@ mod tests {
         let fake = Fake::new("0.3.0", b"x", &new_ext("0.3.0"));
         let o = check(&fake, "0.3.0", &exe, IDLE).unwrap();
         assert_eq!(o.extension, Part::Missing);
-        assert_eq!(summarize(&o).0, "latest");
+        assert_eq!(summarize(&o, false).0, "latest");
         assert!(!d.join("extension").exists());
     }
 

@@ -1,10 +1,12 @@
 //! 見る側 (管理者の画面) から拠点 PC の自己更新を頼む。合図は首振りと同じデータチャネル `ptz` の `type: "update"`。
 //! 中身は拡張の「今すぐ確認」(update_check) と同じ `update::check` で、結果は拡張と見る人全員へ返す。
 
-/// 見る側からの `{"type":"update","action":"check"}` なら true
-pub fn is_check(text: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return false };
-    v.get("type").and_then(serde_json::Value::as_str) == Some("update") && v.get("action").and_then(serde_json::Value::as_str) == Some("check")
+/// 見る側からの `{"type":"update","action":"check"}` なら Some(force)。`"force":true` (0.4.9〜) は見る人が居ても
+/// 拡張を入れ替え、exe も見る人を待たずに起動し直す (見ている人の映像は一度切れる)
+pub fn parse_check(text: &str) -> Option<bool> {
+    let v = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let is_check = v.get("type").and_then(serde_json::Value::as_str) == Some("update") && v.get("action").and_then(serde_json::Value::as_str) == Some("check");
+    is_check.then(|| v.get("force").and_then(serde_json::Value::as_bool).unwrap_or(false))
 }
 
 /// データチャネルが開いたら送る (見る側はこれを見て版と「更新を確認」を出す)。拡張の版は読めなければ null
@@ -23,10 +25,13 @@ mod tests {
 
     #[test]
     fn parses_check_only() {
-        assert!(is_check(r#"{"type":"update","action":"check"}"#));
-        assert!(!is_check(r#"{"type":"update","action":"install"}"#));
-        assert!(!is_check(r#"{"type":"ptz","action":"check"}"#));
-        assert!(!is_check("x"));
+        assert_eq!(parse_check(r#"{"type":"update","action":"check"}"#), Some(false));
+        assert_eq!(parse_check(r#"{"type":"update","action":"check","force":true}"#), Some(true));
+        assert_eq!(parse_check(r#"{"type":"update","action":"check","force":false}"#), Some(false));
+        assert_eq!(parse_check(r#"{"type":"update","action":"check","force":"yes"}"#), Some(false));
+        assert_eq!(parse_check(r#"{"type":"update","action":"install"}"#), None);
+        assert_eq!(parse_check(r#"{"type":"ptz","action":"check"}"#), None);
+        assert_eq!(parse_check("x"), None);
     }
 
     #[test]

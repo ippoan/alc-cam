@@ -52,8 +52,18 @@ pub enum Out {
     Peer { viewer_id: String, ok: bool, message: String, closed: bool },
     Log { message: String },
     /// 自己更新の状況。`state` は checking / latest / installed / deferred / failed / unsupported (checking 以外で終わり)。
-    /// `extension_deferred`: 新しい拡張を見る人が居なくなるまで待たせた (拡張は少し後に確認し直す。0.4.5〜)
-    Update { state: &'static str, current: &'static str, latest: Option<String>, message: String, extension_deferred: bool },
+    /// `extension_deferred`: 新しい拡張を見る人が居なくなるまで待たせた (0.4.5〜)。
+    /// `extension_on_idle`: その拡張は host が見る人 0 人になったところで自分から入れる (0.4.9〜。拡張は 2 分後の確認し直しをしない)。
+    /// `extension_installed`: この確認で拡張のフォルダを入れ替えた (0.4.9〜。拡張は見る人が居ても読み込み直す: force のとき)
+    Update {
+        state: &'static str,
+        current: &'static str,
+        latest: Option<String>,
+        message: String,
+        extension_deferred: bool,
+        extension_on_idle: bool,
+        extension_installed: bool,
+    },
     /// 自己更新で exe を入れ替えたので、見る人が居ない今のうちに終わる (TEARDOWN してから)。
     /// 拡張は待たずに起動し直す (0.4.6〜。古い拡張は知らない type を捨て、port が切れたのを見て起動し直す)
     Restart { message: String },
@@ -121,9 +131,9 @@ mod tests {
         assert_eq!(len, out.len() - 4);
 
         let mut out = Vec::new();
-        let m = Out::Update { state: "installed", current: "0.3.0", latest: Some("0.3.1".into()), message: String::new(), extension_deferred: true };
+        let m = Out::Update { state: "installed", current: "0.3.0", latest: Some("0.3.1".into()), message: String::new(), extension_deferred: true, extension_on_idle: true, extension_installed: false };
         write(&mut out, &m).unwrap();
-        assert_eq!(&out[4..], br#"{"type":"update","state":"installed","current":"0.3.0","latest":"0.3.1","message":"","extension_deferred":true}"#);
+        assert_eq!(&out[4..], br#"{"type":"update","state":"installed","current":"0.3.0","latest":"0.3.1","message":"","extension_deferred":true,"extension_on_idle":true,"extension_installed":false}"#);
 
         let mut out = Vec::new();
         write(&mut out, &Out::Peer { viewer_id: "v1".into(), ok: false, message: "x".into(), closed: true }).unwrap();

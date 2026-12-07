@@ -39,7 +39,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `peer` | `viewer_id`, `ok`, `message`, `closed` | その見る人との接続の状態 (STUN で確認中 (0.4.8〜) / answer 待ち / 接続 (P2P) / 失敗 / 離れた)。`closed: true` (0.4.7〜) は host がその人の PeerConnection を畳んだ (切れた・見る側が閉じた・繋がらなかった・answer が来なかった・上限で断った・`stop`)。拡張は見る人の一覧から外す (cam-room の `peer_left` が来ないまま切れた人を「見る人」に数え続けないため。同じ人が入り直せば `peer_joined` でまた足す)。古い拡張は `closed` を見ない |
 | `log` | `message` | 診断用 |
 | `restart` | `message` | (0.4.6〜) 自己更新で exe を入れ替えたので、見る人が居ない今のうちに TEARDOWN して終わる。拡張は待たずに起動し直す (古い拡張は知らない type を捨て、落ちたものとして 1 秒後に起動し直す) |
-| `update` | `state`, `current`, `latest`, `message`, `extension_deferred` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は見る人が居ないときに `restart` して新しい exe で起動し直す、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた (拡張は 2 分後に確認し直す) |
+| `update` | `state`, `current`, `latest`, `message`, `extension_deferred`, `extension_on_idle`, `extension_installed` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は見る人が居ないときに `restart` して新しい exe で起動し直す、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた。`extension_on_idle` (0.4.9〜): その拡張は host が見る人 0 人になった巡で自分から入れるので、拡張は 2 分後の確認し直しを予約しない (`false` か無い = 0.4.8 までの host。拡張は 2 分後に確認し直す)。`extension_installed` (0.4.9〜): この確認で拡張のフォルダを入れ替えた。拡張は見る人が居ても読み込み直す (host が見る人 0 人を確かめたか、見る側の強制) |
 
 ## host の中の流れ
 
@@ -205,11 +205,19 @@ e2e の偽カメラ (`test/fake-rtsp.mjs` / `test/fake-cgi.mjs`) は AAC 32kHz �
 | 向き | メッセージ | いつ |
 |---|---|---|
 | host → 見る側 | `{"type":"update","event":"caps","host":"0.4.5","extension":"0.4.5"}` (`extension` は host の隣の `extension\manifest.json` の版。読めなければ null) | チャネルが開いた直後と `hello` を受けたとき (首振り・通話の `caps` の後) |
-| 見る側 → host | `{"type":"update","action":"check"}` | 「更新を確認」を押した。確認中に重ねて来たものは捨てる |
+| 見る側 → host | `{"type":"update","action":"check"}` | 「更新を確認」を押した。確認中に重ねて来たものは捨てる (force も) |
+| 見る側 → host | `{"type":"update","action":"check","force":true}` (0.4.9〜) | 「強制で切り替える」を押した (`deferred` のときに出す)。見る人が居ても拡張を入れ替え、host の exe も見る人を待たずに `restart` する。**見ている人の映像は一度切れる** (拡張の読み込み直し・host の起動し直し)。`force` を知らない 0.4.8 までの host は普通の check として扱う |
 | host → 見る側 | `{"type":"update","event":"state","state","current","latest","message"}` (`state` は拡張への `update` と同じ: checking / latest / installed / deferred / failed / unsupported) | 確認の経過・結果。見る人全員へ |
 
 - host の exe は入れ替えた後、見る人が全員抜けたところで `restart` を拡張へ送って終わり、拡張が起動し直して新しい版で動く
   (0.4.5 までは見る人が抜けると host が終わったので次の起動で自然に替わったが、0.4.6 から配信中は終わらないため)
-- 拡張は見る人が居る間は入れ替えない (`Part::Deferred`)。そのとき host → 拡張の `update` に `extension_deferred: true` を付け、
-  拡張は 2 分後に確認し直す (まだ見る人が居ればまた待ち)。見る人が居なくなった後の確認で入れ替わり、拡張が読み込み直す
+- 拡張は見る人が居る間は入れ替えない (`Part::Deferred`、`state` は `deferred`)。そのとき host → 拡張の `update` に `extension_deferred: true` を付ける。
+  0.4.9 から host はその待ちを覚えておき (`update::Plan`)、**見る人が 0 人になった巡で確認し直して入れる** (拡張の 2 分後の確認し直しは
+  `extension_on_idle: true` を見て予約しない。二重に走らせない)。入れたら `extension_installed: true` を返し、拡張が読み込み直す。
+  exe も入れ替えていたら、拡張の確認し直しが済んでから `restart` する。起動したときディスクの拡張が自分より古い
+  (exe だけ入れ替えて起動し直した) ときも同じ待ちにする。
+  0.4.8 までは拡張の 2 分後の確認し直しだけで、その時点で見る人が居ればまた後回しになった (切って 2 分以内に繋ぎ直す・
+  見る人が絶えない拠点では入れ替わらない。2026-12-07 北九州で host v0.4.8・拡張 v0.4.7 のまま残った。Refs ippoan/alc-app#837)
+- 強制 (`force: true`) は見る人を数えずに確認する。拡張を入れたら拡張が読み込み直し (見ている人は一度切れて繋ぎ直す)、
+  exe を入れたら見る人が居ても `restart` する
 - 入れ替え済みの exe と同じもの (SHA256 が同じ) は落とし直さない (待ちの間の確認し直しで 5MB を繰り返し落とさない)

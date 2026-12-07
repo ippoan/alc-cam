@@ -112,7 +112,9 @@ runner のユーザーに入れ、自己更新の書き換えを真似て `msiex
   拡張は待たずに起動し直し、新しい exe で RTSP を張り直す (見る人が居る間は待つ)
 - **拡張**: `%LOCALAPPDATA%\alc-cam\extension\manifest.json` より新しければ `alc-cam-extension.zip` を落として SHA256 を確かめ、
   隣の一時フォルダに展開して manifest の版と key (= 拡張 ID) を確かめてから、フォルダごと rename で入れ替える。
-  **見る人が居る間は入れ替えない** (次の確認に回す)。拡張はディスクの manifest.json の版が動いている版と違えば `chrome.runtime.reload()` で読み込み直す
+  **見る人が居る間は入れ替えない** (後回しにし、見る人が 0 人になったところで host が入れる。0.4.9〜)。
+  見る側の「強制で切り替える」(`force`) は見る人が居ても入れ替え、host も起動し直す (見ている映像は一度切れる)。
+  拡張はディスクの manifest.json の版が動いている版と違えば `chrome.runtime.reload()` で読み込み直す
 
 どこで失敗しても今の版のまま動く (2 つ目の rename が失敗したら 1 つ目を戻す)。出る先は github.com と `*.githubusercontent.com` の https だけ
 (redirect 先も確かめる)。パネルの「host 更新」に拡張と host の版と結果が出る。

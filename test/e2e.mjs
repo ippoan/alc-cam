@@ -293,6 +293,14 @@ try {
     a: await waitFor(async () => { const s = await a.evaluate(() => window.camState.update.states); return s.length ? s : null; }, 10_000, 'A に更新の結果'),
     b: await waitFor(async () => { const s = await b.evaluate(() => window.camState.update.states); return s.length ? s : null; }, 10_000, 'B に更新の結果'),
   };
+  // 強制 (force: true、0.4.9〜) も同じ確認として受け、結果を返す (Linux の host は unsupported のまま。見ている A は切れない)
+  const statesBeforeForce = (await a.evaluate(() => window.camState.update.states)).length;
+  await a.evaluate(() => window.updateCheck(true));
+  results.updateForce = await waitFor(async () => {
+    const s = await a.evaluate(() => window.camState.update.states);
+    return s.length > statesBeforeForce ? s.slice(statesBeforeForce) : null;
+  }, 10_000, 'A に強制の更新の結果');
+  results.updateForcePc = await a.evaluate(() => window.camState.pc);
 
   // caps の送り直し: hello を送ると、チャネルが開いた時と同じ caps 3 通がその人にだけもう一度届く
   const capsSeen = (page) => page.evaluate(() => window.camState.capsSeen);
@@ -601,6 +609,7 @@ const checks = results.error ? {} : {
   // 見る側からの更新の確認: host の版が caps で届き、結果は頼んだ A にも見ているだけの B にも届く
   updateFromViewer: results.updateCaps?.host === VERSION && 'extension' in results.updateCaps &&
     [results.updateStates.a, results.updateStates.b].every((s) => s.at(-1).state === 'unsupported' && s.at(-1).current === VERSION),
+  updateForceFromViewer: results.updateForce?.at(-1)?.state === 'unsupported' && results.updateForcePc === 'connected',
   ptzSteps: ['move=left', 'move=up'].every((m) => results.ptz.stats.calls.filter((c) => c.startsWith(m)).length >= 2),
   ptzOneAtATime: results.ptz.stats.maxInFlight === 1 && results.ptz.stats.unauthorized === 0,
   // A の stop で B は止まらない・B の stop の後は送らない・stop が無くても 1 秒で止まる
