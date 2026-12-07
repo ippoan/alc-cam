@@ -25,7 +25,8 @@
 //! その人の PeerConnection だけ畳む。
 //!
 //! 自己更新で exe を入れ替えたら、見る人が居ないときに `restart` を送って (TEARDOWN して) 終わる。
-//! 拡張はすぐ起動し直し、新しい exe で動く。
+//! 拡張はすぐ起動し直し、新しい exe で動く。見る人が居て拡張を後回しにしたら、見る人が 0 人になった巡で
+//! 確認し直して入れる (0.4.9〜)。見る側の `force` は見る人を待たずに両方入れ替える (`update::Plan`)。
 
 mod camera;
 mod hub;
@@ -100,10 +101,9 @@ fn main() {
     }
     // 見る側へ出す版 (拡張はディスクの manifest.json。自己更新で変わったら読み直す)
     let mut update_caps = remote::caps(VERSION, exe.as_deref().and_then(update::extension_version).as_deref());
-    let (upd_tx, upd_rx) = mpsc::channel::<(Out, bool)>();
-    let mut updating = false;
-    // exe を入れ替えた (新しい版は起動し直してから)。見る人が居なくなったら起動し直す
-    let mut restart_pending = false;
+    let (upd_tx, upd_rx) = mpsc::channel::<(Out, Option<update::Outcome>)>();
+    // 確認は 1 本ずつ・後回しの拡張は見る人 0 人で入れる・入れ替えた exe は見る人 0 人 (force なら今すぐ) で起動し直す
+    let mut plan = update::Plan::new(VERSION, exe.as_deref().and_then(update::extension_version).as_deref());
     // 拡張の入れ替えは見る人が居ない時だけ (再読み込みで配信が切れる)。更新のスレッドが見る
     let watching = Arc::new(AtomicUsize::new(0));
 
@@ -188,18 +188,17 @@ fn main() {
                 Some(v) => v.add_candidate(&candidate),
             },
             // 確認中に重ねて来たものは捨てる
-            Some(Ok(In::UpdateCheck)) if updating => {}
             Some(Ok(In::UpdateCheck)) => {
-                updating = true;
-                start_update(upd_tx.clone(), watching.clone());
+                if let Some(force) = plan.request(false) {
+                    start_update(upd_tx.clone(), watching.clone(), force);
+                }
             }
         }
 
-        while let Ok((m, host_installed)) = upd_rx.try_recv() {
-            restart_pending |= host_installed;
+        while let Ok((m, outcome)) = upd_rx.try_recv() {
             if let Out::Update { state, current, latest, message, .. } = &m {
                 if *state != "checking" {
-                    updating = false;
+                    plan.finished(outcome.as_ref());
                     update_caps = remote::caps(VERSION, exe.as_deref().and_then(update::extension_version).as_deref());
                 }
                 let text = remote::state(state, current, latest.as_deref(), message);
@@ -278,7 +277,8 @@ fn main() {
         // 首振り: 見る側の命令 → 交通整理 → カメラへ 1 本ずつ → 結果を命令した人へ
         let now = Instant::now();
         let mut replies = Vec::new();
-        let mut remote_check = false;
+        // 見る側からの更新の確認 (Some(force))。1 巡に何通来ても 1 回、どれかが force なら force
+        let mut remote_check: Option<bool> = None;
         for viewer_id in hub.ids() {
             let Some(v) = hub.get_mut(&viewer_id) else { continue };
             // 話している人の声だけをカメラへ。他の人の声は捨てる
@@ -292,8 +292,8 @@ fn main() {
                     v.send_caps(&update_caps);
                     continue;
                 }
-                if remote::is_check(&text) {
-                    remote_check = true;
+                if let Some(force) = remote::parse_check(&text) {
+                    remote_check = Some(remote_check.unwrap_or(false) || force);
                     continue;
                 }
                 match talk::parse(&text) {
@@ -324,10 +324,10 @@ fn main() {
         }
 
         // 見る側からの更新の確認 (拡張の update_check と同じ。確認中なら重ねない)
-        if remote_check && !updating {
-            updating = true;
-            out(Out::Log { message: "見る側から更新の確認を頼まれました".into() });
-            start_update(upd_tx.clone(), watching.clone());
+        if let Some(force) = remote_check.and_then(|f| plan.request(f)) {
+            let how = if force { "見る側から強制の更新を頼まれました (見る人が居ても入れ替えます)" } else { "見る側から更新の確認を頼まれました" };
+            out(Out::Log { message: how.into() });
+            start_update(upd_tx.clone(), watching.clone(), force);
         }
 
         // 通話: カメラ側の結果を話そうとした人へ。繋がらなければその人を外す
@@ -372,9 +372,15 @@ fn main() {
 
         watching.store(hub.len(), Ordering::Relaxed);
 
-        // 入れ替えた exe で動き直す: 見る人が居ないときだけ (映像を切らない)。確認のためだけの host (config なし) は
-        // 拡張がすぐ切るので何もしない
-        if update::should_restart(restart_pending, hub.len(), config.is_some()) {
+        // 後回しにした拡張: 見る人が 0 人になった巡で確認し直して入れる (拡張の 2 分後の確認し直しを待たない)
+        if plan.on_idle(hub.len()) {
+            out(Out::Log { message: "見る人が居なくなったので、後回しにした拡張の更新を入れます".into() });
+            start_update(upd_tx.clone(), watching.clone(), false);
+        }
+
+        // 入れ替えた exe で動き直す: 見る人が居ないときだけ (映像を切らない。force なら待たない)。
+        // 確認のためだけの host (config なし) は拡張がすぐ切るので何もしない
+        if plan.should_restart(hub.len(), config.is_some()) {
             out(Out::Restart { message: "自己更新した host で起動し直します".into() });
             return shutdown(camera);
         }
@@ -394,30 +400,42 @@ fn shutdown(camera: Option<Camera>) {
 }
 
 fn update_msg(state: &'static str, latest: Option<String>, message: String) -> Out {
-    Out::Update { state, current: VERSION, latest, message, extension_deferred: false }
+    Out::Update { state, current: VERSION, latest, message, extension_deferred: false, extension_on_idle: false, extension_installed: false }
 }
 
 /// 自己更新は別スレッドで (落とす間も映像を止めない)。結果は `tx` へ。入れ替えは Windows だけ
-/// `tx` には (拡張へ返す update, host の exe を入れ替えたか) を送る
-fn start_update(tx: mpsc::Sender<(Out, bool)>, watching: Arc<AtomicUsize>) {
+/// `tx` には (拡張へ返す update, 終わった確認の結果 (checking と版の情報が読めなかったときは None)) を送る。
+/// `force` は見る人が居ても拡張を入れ替える (見ている人の映像は拡張の読み込み直しで一度切れる)
+fn start_update(tx: mpsc::Sender<(Out, Option<update::Outcome>)>, watching: Arc<AtomicUsize>, force: bool) {
     if !cfg!(windows) {
-        let _ = tx.send((update_msg("unsupported", None, "自己更新は Windows だけです".into()), false));
+        let _ = tx.send((update_msg("unsupported", None, "自己更新は Windows だけです".into()), None));
         return;
     }
-    let _ = tx.send((update_msg("checking", None, String::new()), false));
+    let _ = tx.send((update_msg("checking", None, String::new()), None));
     thread::spawn(move || {
-        let busy = move || watching.load(Ordering::Relaxed) > 0;
+        let busy = move || !force && watching.load(Ordering::Relaxed) > 0;
         let res = std::env::current_exe()
             .map_err(|e| format!("自分の場所が分かりません: {e}"))
             .and_then(|exe| update::check(&update::GitHub::default(), VERSION, &exe, &busy));
         let _ = tx.send(match res {
             Ok(o) => {
-                let (state, message) = update::summarize(&o);
+                let (state, message) = update::summarize(&o, force);
                 let extension_deferred = o.extension == update::Part::Deferred;
-                let host_installed = o.host == update::Part::Installed;
-                (Out::Update { state, current: VERSION, latest: Some(o.latest), message, extension_deferred }, host_installed)
+                let extension_installed = o.extension == update::Part::Installed;
+                let latest = Some(o.latest.clone());
+                let m = Out::Update {
+                    state,
+                    current: VERSION,
+                    latest,
+                    message,
+                    extension_deferred,
+                    // 後回しにした拡張は、見る人が 0 人になった巡でこの host が入れる (`update::Plan`)
+                    extension_on_idle: extension_deferred,
+                    extension_installed,
+                };
+                (m, Some(o))
             }
-            Err(e) => (update_msg("failed", None, e), false),
+            Err(e) => (update_msg("failed", None, e), None),
         });
     });
 }

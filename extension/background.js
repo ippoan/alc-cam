@@ -46,7 +46,8 @@ const ALARM = 'alc-cam-watchdog';
 // 閉じるので、その間に RTSP を張らない (待機の端末はカメラに触らない)。見る人が来たら待たずに起動する
 const HOST_WARM_DELAY_MS = 1_500;
 const UPDATE_ALARM = 'alc-cam-host-update';
-// 新しい拡張を見る人が居る間は待たせた (host の update の extension_deferred) とき、確認し直すまでの分
+// 新しい拡張を見る人が居る間は待たせた (host の update の extension_deferred) とき、確認し直すまでの分。
+// 0.4.9〜の host は見る人が 0 人になったところで自分から入れる (extension_on_idle) ので予約しない
 const UPDATE_RETRY_ALARM = 'alc-cam-host-update-retry';
 const UPDATE_RETRY_MIN = 2;
 const UPDATE_FIRST_MIN = 10;
@@ -304,18 +305,22 @@ function reportUpdate(msg) {
   report({ update: updateLabel(msg), hostVersion: msg.current, updateState: msg.state, updateAt: Date.now() });
   if (msg.state === 'error') noteError(`更新: ${msg.message}`);
   if (msg.state === 'checking') return false;
-  // 見る人が居なくなったら入れられるよう、6 時間待たずに確認し直す (まだ居ればまた待ちになり、また予約する)
-  if (msg.extension_deferred) chrome.alarms.create(UPDATE_RETRY_ALARM, { delayInMinutes: UPDATE_RETRY_MIN });
-  reloadIfUpdatedOnDisk();
+  // 新しい拡張を見る人が居る間は待たせた: 0.4.9〜の host (extension_on_idle) は見る人が 0 人になったところで自分から入れる。
+  // それより前の host には、6 時間待たずに確認し直す (まだ居ればまた待ちになり、また予約する)
+  if (msg.extension_deferred && !msg.extension_on_idle) chrome.alarms.create(UPDATE_RETRY_ALARM, { delayInMinutes: UPDATE_RETRY_MIN });
+  else if (msg.extension_deferred) chrome.alarms.clear(UPDATE_RETRY_ALARM);
+  // この確認で host が拡張を入れ替えた (見る人 0 人か、見る側の強制): 見る人が居ても読み込み直す
+  reloadIfUpdatedOnDisk(msg.extension_installed === true);
   return true;
 }
 
 // host が拡張のフォルダを入れ替えていたら (ディスクの manifest.json の版が動いている版と違う) 読み込み直す。
-// 見る人が居る間は待つ (host も見る人が居る間は入れ替えない。次の確認か worker の起き直しで拾う)
-async function reloadIfUpdatedOnDisk() {
+// 見る人が居る間は待つ (host も見る人が居る間は入れ替えない。次の確認か worker の起き直しで拾う)。
+// `now`: host がたった今入れ替えた (host が見る人を数えて決めたこと、または強制) ので待たない
+async function reloadIfUpdatedOnDisk(now = false) {
   try {
     const disk = await (await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' })).json();
-    if (disk.version === chrome.runtime.getManifest().version || relay?.viewers.size) return;
+    if (disk.version === chrome.runtime.getManifest().version || (!now && relay?.viewers.size)) return;
     console.log(`拡張を v${disk.version} に読み込み直します`);
     chrome.runtime.reload();
   } catch (e) {

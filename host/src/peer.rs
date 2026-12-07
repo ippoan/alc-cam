@@ -352,7 +352,7 @@ mod tests {
         // hello は首振り・通話・自己更新のどれとしても読まれない (main がそれぞれに渡しても何も起きない)
         assert_eq!(ptz::parse(r#"{"type":"hello"}"#), None);
         assert_eq!(talk::parse(r#"{"type":"hello"}"#), None);
-        assert!(!crate::remote::is_check(r#"{"type":"hello"}"#));
+        assert_eq!(crate::remote::parse_check(r#"{"type":"hello"}"#), None);
     }
 
     fn crypto() {
