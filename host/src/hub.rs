@@ -7,13 +7,19 @@
 //! - 1 人の送信の失敗はその人だけ外す。他の人とカメラには響かない
 //! - 音声 (PCMU 20ms) は映像を流し始めた人へそのまま配る。送れなくても外さない (映像は続ける)
 //!
-//! - 見る人が 0 人の間も RTSP は張りっぱなしで、GOP は更新し続ける。最初の 1 人もつながった瞬間に
+//! - 見る人が 0 人の間も RTSP は張りっぱなしで、GOP は更新し続ける。最初の 1 人もつながった後に
 //!   GOP (先頭は IDR) を受け取るので、カメラの次の IDR を待たない。RTSP が切れたら [`Hub::camera_lost`] で捨てる
+//! - GOP を流し始めるのは、繋がって (ICE/DTLS) データチャネル `ptz` が開いてから (0.4.10〜)。開かない見る側 (古い見る側) のために
+//!   繋がってから [`CHANNEL_WAIT`] たったら開いていなくても流す。繋がった直後に GOP (最大 [`MAX_GOP`] フレーム) を一気に流すと、
+//!   同じ UDP で始まる SCTP の INIT 系と重なって落ち、チャネルが開くまで SCTP の再送 (初期 RTO 3 秒の倍々) を待つため
+//!   (Refs ippoan/alc-app#838)。流すときも一気にでなく、見る人ごとに [`PACE_BYTES_PER_SEC`] を超えないよう巡ごとに分ける
+//!   (流している間に来たフレームは後ろに並べる。並べている間にキーフレームが来たら古い分は捨ててそこから)
 //!
 //! I/O を持たない (WebRTC は [`Sink`] の向こう)。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// 1 部屋の見る人の上限 (cam-room の DO と同じ)。上り帯域 = 人数 × stream2 のため
 pub const MAX_VIEWERS: usize = 4;
@@ -21,6 +27,13 @@ pub const MAX_VIEWERS: usize = 4;
 const MAX_GOP: usize = 300;
 /// RTSP を張り直した後の最初のフレームを、前の最後のフレームのこれだけ後に置く (90kHz で 1/30 秒)
 const REBASE_STEP: u64 = 3000;
+/// 繋がってからデータチャネルが開くのを待つ上限。過ぎたら開いていなくても GOP を流す (チャネルを開かない古い見る側)
+pub const CHANNEL_WAIT: Duration = Duration::from_secs(2);
+/// GOP を流す速さの上限 (見る人ごと。1 MB/s = 8 Mbps)。stream2 (1 Mbps 前後) の 8 倍ほどで、2 秒の GOP なら 0.2 秒ほどで
+/// 追いつく。上り回線とルーターの列を一気に埋めない (SCTP・STUN の小さいパケットを落とさない) ための上限
+const PACE_BYTES_PER_SEC: u64 = 1_000_000;
+/// 一度に流してよい量 (バケツの深さ)。stream2 の IDR 1 枚がまるごと入る大きさにして、最初の絵は待たせない
+const PACE_BURST: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
@@ -34,6 +47,8 @@ pub struct Frame {
 pub trait Sink {
     /// ICE/DTLS が繋がって映像を書ける
     fn is_connected(&self) -> bool;
+    /// データチャネル `ptz` が開いた (SCTP の立ち上げが済んだ)
+    fn channel_open(&self) -> bool;
     fn write(&mut self, f: &Frame) -> Result<(), String>;
     /// カメラの音 (PCMU 20ms ぶん)
     fn write_audio(&mut self, pcmu: &[u8]) -> Result<(), String>;
@@ -43,8 +58,67 @@ struct Slot<V> {
     v: V,
     /// キーフレームを渡した (= 以後の差分フレームを渡してよい)
     started: bool,
-    /// 繋がったのを見て GOP を流し終えた
-    flushed: bool,
+    phase: Phase,
+}
+
+enum Phase {
+    /// 繋がるのを待っている (`Some` は繋がったのを見た時刻。チャネルが開くのを待っている)
+    Waiting(Option<Instant>),
+    /// GOP とその後のフレームを少しずつ流している
+    Draining(Pacer),
+    /// 追いついた。カメラのフレームをそのまま渡す
+    Live,
+}
+
+/// GOP を流す見る人 1 人ぶんの列とバケツ
+struct Pacer {
+    queue: VecDeque<Frame>,
+    /// 今流してよいバイト数 (`PACE_BURST` まで溜まる)
+    credit: u64,
+    at: Instant,
+}
+
+impl Pacer {
+    fn new(queue: VecDeque<Frame>, now: Instant) -> Self {
+        Self { queue, credit: PACE_BURST, at: now }
+    }
+
+    /// 経った時間ぶん流してよい量を足す
+    fn refill(&mut self, now: Instant) {
+        let gained = now.saturating_duration_since(self.at).as_micros() as u64 * PACE_BYTES_PER_SEC / 1_000_000;
+        if gained > 0 {
+            self.credit = (self.credit + gained).min(PACE_BURST);
+            self.at = now;
+        }
+    }
+
+    /// 並べる。列が溢れるかキーフレームが来たら古い分は捨てる (流していない古いフレームを溜め続けない)
+    fn push(&mut self, f: &Frame) {
+        if f.key || self.queue.len() >= MAX_GOP {
+            self.queue.clear();
+        }
+        self.queue.push_back(f.clone());
+    }
+}
+
+/// [`Hub::flush_connected`] の結果
+pub struct Flushed<V> {
+    /// 送れなかった人 (外した)
+    pub failed: Vec<(String, V, String)>,
+    /// この巡で GOP を流し始めた人
+    pub started: Vec<GopStart>,
+}
+
+/// GOP を流し始めた 1 人ぶん (診断のログ用)
+#[derive(Debug, PartialEq)]
+pub struct GopStart {
+    pub viewer_id: String,
+    pub frames: usize,
+    pub bytes: usize,
+    /// データチャネルが開いたので流し始めた (false は [`CHANNEL_WAIT`] を待ち切った)
+    pub channel_open: bool,
+    /// 繋がってから流し始めるまで
+    pub waited: Duration,
 }
 
 pub struct Hub<V> {
@@ -105,7 +179,7 @@ impl<V: Sink> Hub<V> {
         if !self.viewers.contains_key(id) && self.viewers.len() >= MAX_VIEWERS {
             return Err(InsertError::Full);
         }
-        self.viewers.insert(id.to_string(), Slot { v, started: false, flushed: false });
+        self.viewers.insert(id.to_string(), Slot { v, started: false, phase: Phase::Waiting(None) });
         Ok(())
     }
 
@@ -121,6 +195,9 @@ impl<V: Sink> Hub<V> {
         self.timeline.rebase = true;
         for slot in self.viewers.values_mut() {
             slot.started = false;
+            if let Phase::Draining(p) = &mut slot.phase {
+                p.queue.clear();
+            }
         }
     }
 
@@ -153,11 +230,16 @@ impl<V: Sink> Hub<V> {
         }
         let mut failed = Vec::new();
         for (id, slot) in &mut self.viewers {
-            if !slot.flushed {
-                continue; // 繋がった時に GOP ごと受け取る
-            }
-            if let Err(e) = deliver(slot, &f) {
-                failed.push((id.clone(), e));
+            match &mut slot.phase {
+                // 流し始める時に GOP ごと受け取る
+                Phase::Waiting(_) => {}
+                // 流している途中: 列の後ろへ (順番を崩さない)
+                Phase::Draining(p) => p.push(&f),
+                Phase::Live => {
+                    if let Err(e) = deliver(&mut slot.v, &mut slot.started, &f) {
+                        failed.push((id.clone(), e));
+                    }
+                }
             }
         }
         self.take_failed(failed)
@@ -165,28 +247,53 @@ impl<V: Sink> Hub<V> {
 
     /// カメラの音 (PCMU 20ms) を、映像を流し始めた全員へ。送れない人は飛ばす (音が出ないだけ)
     pub fn on_audio(&mut self, pcmu: &[u8]) {
-        for slot in self.viewers.values_mut().filter(|s| s.flushed) {
+        for slot in self.viewers.values_mut().filter(|s| matches!(s.phase, Phase::Live)) {
             let _ = slot.v.write_audio(pcmu);
         }
     }
 
-    /// viewer の状態が進んだあとに呼ぶ: 繋がったばかりの人へ GOP を流す。送れなかった人は外して返す
-    pub fn flush_connected(&mut self) -> Vec<(String, V, String)> {
+    /// viewer の状態が進んだあと (毎巡) に呼ぶ: 繋がってチャネルが開いた人 (か [`CHANNEL_WAIT`] 待った人) へ GOP を流し始め、
+    /// 流している人へは続きを [`PACE_BYTES_PER_SEC`] の範囲で渡す。送れなかった人は外して返す
+    pub fn flush_connected(&mut self, now: Instant) -> Flushed<V> {
+        let mut out = Flushed { failed: Vec::new(), started: Vec::new() };
         let mut failed = Vec::new();
         for (id, slot) in &mut self.viewers {
-            if slot.flushed || !slot.v.is_connected() {
-                continue;
+            if let Phase::Waiting(since) = &mut slot.phase {
+                if !slot.v.is_connected() {
+                    continue;
+                }
+                let since = *since.get_or_insert(now);
+                let channel_open = slot.v.channel_open();
+                let waited = now.saturating_duration_since(since);
+                if !channel_open && waited < CHANNEL_WAIT {
+                    continue;
+                }
+                out.started.push(GopStart {
+                    viewer_id: id.clone(),
+                    frames: self.gop.len(),
+                    bytes: self.gop.iter().map(|f| f.data.len()).sum(),
+                    channel_open,
+                    waited,
+                });
+                slot.started = false;
+                slot.phase = Phase::Draining(Pacer::new(self.gop.iter().cloned().collect(), now));
             }
-            slot.flushed = true;
-            slot.started = false;
-            for f in &self.gop {
-                if let Err(e) = deliver(slot, f) {
+            let Phase::Draining(p) = &mut slot.phase else { continue };
+            p.refill(now);
+            while p.credit > 0 {
+                let Some(f) = p.queue.pop_front() else { break };
+                p.credit = p.credit.saturating_sub(f.data.len() as u64);
+                if let Err(e) = deliver(&mut slot.v, &mut slot.started, &f) {
                     failed.push((id.clone(), e));
                     break;
                 }
             }
+            if p.queue.is_empty() {
+                slot.phase = Phase::Live;
+            }
         }
-        self.take_failed(failed)
+        out.failed = self.take_failed(failed);
+        out
     }
 
     fn take_failed(&mut self, failed: Vec<(String, String)>) -> Vec<(String, V, String)> {
@@ -197,12 +304,12 @@ impl<V: Sink> Hub<V> {
     }
 }
 
-fn deliver<V: Sink>(slot: &mut Slot<V>, f: &Frame) -> Result<(), String> {
-    if !slot.started && !f.key {
+fn deliver<V: Sink>(v: &mut V, started: &mut bool, f: &Frame) -> Result<(), String> {
+    if !*started && !f.key {
         return Ok(());
     }
-    slot.v.write(f)?;
-    slot.started = true;
+    v.write(f)?;
+    *started = true;
     Ok(())
 }
 
@@ -213,6 +320,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         connected: bool,
+        channel: bool,
         got: Vec<u64>,
         audio: usize,
         fail: bool,
@@ -221,6 +329,9 @@ mod tests {
     impl Sink for Fake {
         fn is_connected(&self) -> bool {
             self.connected
+        }
+        fn channel_open(&self) -> bool {
+            self.channel
         }
         fn write(&mut self, f: &Frame) -> Result<(), String> {
             if self.fail {
@@ -242,9 +353,117 @@ mod tests {
         Frame { key, ts, data: Arc::from(&[0u8][..]) }
     }
 
+    fn sized(ts: u64, key: bool, len: usize) -> Frame {
+        Frame { key, ts, data: Arc::from(vec![0u8; len]) }
+    }
+
+    /// 繋がってチャネルも開いた (今の見る側)
     fn connect(hub: &mut Hub<Fake>, id: &str) {
-        hub.get_mut(id).unwrap().connected = true;
-        assert!(hub.flush_connected().is_empty());
+        let v = hub.get_mut(id).unwrap();
+        v.connected = true;
+        v.channel = true;
+        assert!(hub.flush_connected(Instant::now()).failed.is_empty());
+    }
+
+    #[test]
+    fn gop_waits_for_the_data_channel() {
+        let t0 = Instant::now();
+        let mut hub = Hub::default();
+        for (ts, key) in [(1, true), (2, false)] {
+            hub.on_frame(frame(ts, key));
+        }
+        hub.insert("a", Fake::default()).unwrap();
+        hub.get_mut("a").unwrap().connected = true;
+        // 繋がっただけ (SCTP はまだ): GOP も、その後のフレームも流さない
+        assert!(hub.flush_connected(t0).started.is_empty());
+        hub.on_frame(frame(3, false));
+        assert!(hub.flush_connected(t0 + Duration::from_millis(1500)).started.is_empty());
+        assert!(hub.get_mut("a").unwrap().got.is_empty());
+        // チャネルが開いた: 繋がった時からの待ちと GOP の量を返して流し始める
+        hub.get_mut("a").unwrap().channel = true;
+        let f = hub.flush_connected(t0 + Duration::from_millis(1600));
+        assert_eq!(
+            f.started,
+            [GopStart { viewer_id: "a".into(), frames: 3, bytes: 3, channel_open: true, waited: Duration::from_millis(1600) }]
+        );
+        assert_eq!(hub.get_mut("a").unwrap().got, [1, 2, 3]);
+        hub.on_frame(frame(4, false));
+        assert_eq!(hub.get_mut("a").unwrap().got, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn gop_flows_after_channel_wait_without_a_channel() {
+        // データチャネルを開かない古い見る側: 繋がってから CHANNEL_WAIT たったら流す
+        let t0 = Instant::now();
+        let mut hub = Hub::default();
+        hub.on_frame(frame(1, true));
+        hub.insert("a", Fake::default()).unwrap();
+        hub.get_mut("a").unwrap().connected = true;
+        assert!(hub.flush_connected(t0).started.is_empty());
+        assert!(hub.flush_connected(t0 + CHANNEL_WAIT - Duration::from_millis(1)).started.is_empty());
+        assert!(hub.get_mut("a").unwrap().got.is_empty());
+        let f = hub.flush_connected(t0 + CHANNEL_WAIT);
+        assert_eq!(f.started.len(), 1);
+        assert!(!f.started[0].channel_open);
+        assert_eq!(f.started[0].waited, CHANNEL_WAIT);
+        assert_eq!(hub.get_mut("a").unwrap().got, [1]);
+    }
+
+    #[test]
+    fn gop_is_paced_and_new_frames_queue_behind_it() {
+        let t0 = Instant::now();
+        let mut hub = Hub::default();
+        // 40 KB の IDR + 10 KB × 9。バケツ (64 KB) では一度に流しきれない
+        hub.on_frame(sized(0, true, 40_000));
+        for ts in 1..10 {
+            hub.on_frame(sized(ts, false, 10_000));
+        }
+        hub.insert("a", Fake::default()).unwrap();
+        connect_at(&mut hub, "a", t0);
+        // 64 KB ぶん (IDR + 3 枚。4 枚目でバケツが空になる)
+        assert_eq!(hub.get_mut("a").unwrap().got, [0, 1, 2, 3]);
+        // 流している間に来たフレームは列の後ろ (先に飛ばして渡さない)
+        hub.on_frame(sized(10, false, 10_000));
+        assert_eq!(hub.get_mut("a").unwrap().got.len(), 4);
+        // 同じ時刻ではもう流さない。20 ms で 20 KB (= 2 枚) ぶん溜まる
+        hub.flush_connected(t0);
+        assert_eq!(hub.get_mut("a").unwrap().got.len(), 4);
+        hub.flush_connected(t0 + Duration::from_millis(20));
+        assert_eq!(hub.get_mut("a").unwrap().got, [0, 1, 2, 3, 4, 5]);
+        // 追いついたら以後はそのまま渡す。音声も追いついてから
+        hub.on_audio(&[0xff; 160]);
+        assert_eq!(hub.get_mut("a").unwrap().audio, 0);
+        hub.flush_connected(t0 + Duration::from_secs(1));
+        assert_eq!(hub.get_mut("a").unwrap().got, (0..=10).collect::<Vec<_>>());
+        hub.on_frame(sized(11, false, 10_000));
+        hub.on_audio(&[0xff; 160]);
+        assert_eq!(hub.get_mut("a").unwrap().got.last(), Some(&11));
+        assert_eq!(hub.get_mut("a").unwrap().audio, 1);
+    }
+
+    #[test]
+    fn key_frame_while_draining_drops_the_old_backlog() {
+        let t0 = Instant::now();
+        let mut hub = Hub::default();
+        hub.on_frame(sized(0, true, 60_000));
+        hub.on_frame(sized(1, false, 30_000));
+        hub.on_frame(sized(2, false, 30_000));
+        hub.insert("a", Fake::default()).unwrap();
+        connect_at(&mut hub, "a", t0);
+        assert_eq!(hub.get_mut("a").unwrap().got, [0, 1]);
+        // まだ 2 が残っている間に IDR: 2 は捨てて IDR から
+        hub.on_frame(sized(3, true, 10_000));
+        hub.flush_connected(t0 + Duration::from_secs(1));
+        assert_eq!(hub.get_mut("a").unwrap().got, [0, 1, 3]);
+    }
+
+    fn connect_at(hub: &mut Hub<Fake>, id: &str, now: Instant) {
+        let v = hub.get_mut(id).unwrap();
+        v.connected = true;
+        v.channel = true;
+        let f = hub.flush_connected(now);
+        assert!(f.failed.is_empty());
+        assert_eq!(f.started.len(), 1);
     }
 
     #[test]
