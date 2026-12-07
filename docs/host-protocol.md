@@ -27,7 +27,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `ice_candidate` | `viewer_id`, `candidate` (RTCIceCandidateInit) | 見る側が trickle で送ってきた時 (任意。読めなければ捨てる) |
 | `update_check` | — | 6 時間ごととパネルの「今すぐ確認」。配信中は動いている host へ。host が動いていなければ (停止・待機・担当カメラ待ち) 拡張はこれだけのために起動し (`config` は送らない = RTSP は張らない)、`update` の答えが来たら切る |
 
-上限を超える `start`、知らない `viewer_id` の `sdp_answer` / `ice_candidate` は無視して `log` を返す。
+知らない `viewer_id` の `sdp_answer` / `ice_candidate` は無視して `log` を返す。上限を超える `start` は断って `peer` (`closed: true`) を返す (0.4.6 までは `log`)。
 
 ## host → 拡張
 
@@ -36,7 +36,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `ready` | `version` | 起動した。拡張は居る見る人ごとに `start` を送り直す (host が落ちて起動し直した時のため) |
 | `sdp_offer` | `viewer_id`, `sdp` | 拡張は cam-room へ `sdp_offer {viewer_id, sdp}` として送る (`viewer_id` が `""` なら付けない)。**候補は全部入っている (non-trickle)** |
 | `camera` | `ok`, `message` | カメラ (RTSP は 1 本) の状態 (受信中 / 再接続待ち / 前の host の終わり待ち)。文言に資格情報・宛先は入れない |
-| `peer` | `viewer_id`, `ok`, `message` | その見る人との接続の状態 (answer 待ち / 接続 (P2P) / 失敗 / 離れた) |
+| `peer` | `viewer_id`, `ok`, `message`, `closed` | その見る人との接続の状態 (answer 待ち / 接続 (P2P) / 失敗 / 離れた)。`closed: true` (0.4.7〜) は host がその人の PeerConnection を畳んだ (切れた・見る側が閉じた・繋がらなかった・answer が来なかった・上限で断った・`stop`)。拡張は見る人の一覧から外す (cam-room の `peer_left` が来ないまま切れた人を「見る人」に数え続けないため。同じ人が入り直せば `peer_joined` でまた足す)。古い拡張は `closed` を見ない |
 | `log` | `message` | 診断用 |
 | `restart` | `message` | (0.4.6〜) 自己更新で exe を入れ替えたので、見る人が居ない今のうちに TEARDOWN して終わる。拡張は待たずに起動し直す (古い拡張は知らない type を捨て、落ちたものとして 1 秒後に起動し直す) |
 | `update` | `state`, `current`, `latest`, `message`, `extension_deferred` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は見る人が居ないときに `restart` して新しい exe で起動し直す、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた (拡張は 2 分後に確認し直す) |
@@ -50,7 +50,8 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 3. host 候補 + srflx 候補を入れた offer (映像 H.264 sendonly + 音声 PCMU sendrecv + データチャネル `ptz`) を作って返す。
    音声は映像と同じ stream id (`alc-cam`) なので、`event.streams[0]` を video に付けるだけの見る側でも映像は変わらない
 4. answer を受け、ICE が繋がったら H.264 をそのまま (再エンコードなし) 送る。カメラの音は PCMU 20ms ごと (下の「音声」)
-5. `stop` / 切断 / 30 秒繋がらない → その人の分だけ畳む。他の人には響かない
+5. `stop` / 切断 (ICE の Disconnected、見る側が PeerConnection を閉じた = DTLS の close_notify・SCTP が切れた) / offer から 30 秒 answer が来ない /
+   answer から 30 秒繋がらない → その人の分だけ畳み、拡張へ `peer` (`closed: true`) を返す。他の人には響かない
 
 カメラ (`host/src/camera.rs`・`host/src/hub.rs`):
 
@@ -82,7 +83,7 @@ host → 見る側:
 
 | event | 中身 | いつ |
 |---|---|---|
-| `caps` | `dirs` (`["up","down","left","right"]`), `home` (bool), `presets` (`[1,2,3,4]`), `zoom` (bool) | チャネルが開いた直後に 1 回。見る側はこれを見てボタンを出す |
+| `caps` | `dirs` (`["up","down","left","right"]`), `home` (bool), `presets` (`[1,2,3,4]`), `zoom` (bool) | チャネルが開いた直後に 1 回と、`hello` を受けたとき (下の「caps の送り直し」)。見る側はこれを見てボタンを出す |
 | `result` | `action`, `ok`, `unsupported`, `message` | 命令の結果。命令した人にだけ返す |
 
 ```json
@@ -113,6 +114,24 @@ host の中 (`host/src/ptz.rs`、交通整理は `crates/cam-ptz`):
   ステップの間は最短 200ms。見る人 4 人の命令は最後に来たもの優先 (押し続けの再送は間引かれ、まだ送っていない
   プリセットは後の命令で上書きされる)。失敗したら押し続けでも繰り返さない。見る人が離れたらその人の命令は捨てる
 - e2e の偽カメラだけ、管理画面の port を環境変数 `ALC_CAM_HTTP_PORT` で変える
+
+### caps の送り直し (`type: "hello"`、0.4.7〜)
+
+見る側のつなぎ直しが続くと、新しいチャネルが遅れて開く・`caps` を取りこぼすことがある (方向キー・版の行・「押して話す」が出ない)。
+見る側は同じデータチャネル `ptz` に `hello` を送れば、host はチャネルが開いたときと同じ `caps` 3 通 (首振り → 通話 → 自己更新) を
+**その人にだけ**送り直す。何度送ってもよい (送るたびに 3 通返る)。`type` 以外の欄は見ない。
+
+| 向き | メッセージ | いつ |
+|---|---|---|
+| 見る側 → host | `{"type":"hello"}` | チャネルが開いたあと、`caps` が揃っていないとき (送る時機は見る側が決める) |
+| host → 見る側 | `ptz` の `caps`・`talk` の `caps`・`update` の `caps` の 3 通 (形は各節のとおり) | `hello` を受けたとき |
+
+```json
+{"type":"hello"}
+```
+
+0.4.6 までの host は `hello` を知らず、黙って捨てる (首振り・通話・自己更新のどの `type` にも当たらないので何も返さない。
+エラーも返さない)。見る側は版を問わず送ってよい。`update` の `caps` の版は送り直す時点のもの (自己更新で拡張の版が変わっていれば新しい版)。
 
 ## 音声 (カメラのマイクとスピーカー、0.4.4〜)
 
@@ -161,7 +180,7 @@ host → 見る側:
 
 | event | 中身 | いつ |
 |---|---|---|
-| `caps` | `speak: true` | チャネルが開いた直後に 1 回 (首振りの `caps` の直後)。見る側はこれを見て「押して話す」を出す |
+| `caps` | `speak: true` | チャネルが開いた直後に 1 回と `hello` を受けたとき (首振りの `caps` の直後)。見る側はこれを見て「押して話す」を出す |
 | `state` | `talking` (誰かが話している), `mine` (受け取った人自身が話している) | 話す人が替わるたびに全員へ |
 | `result` | `ok`, `busy` (他の誰かがカメラで通話中), `message` | 話している人へ、カメラのスピーカーに繋がった (`ok: true`、`message` に形式) か、繋がらなかった・切れたか |
 
@@ -182,7 +201,7 @@ e2e の偽カメラ (`test/fake-rtsp.mjs` / `test/fake-cgi.mjs`) は AAC 32kHz �
 
 | 向き | メッセージ | いつ |
 |---|---|---|
-| host → 見る側 | `{"type":"update","event":"caps","host":"0.4.5","extension":"0.4.5"}` (`extension` は host の隣の `extension\manifest.json` の版。読めなければ null) | チャネルが開いた直後 (首振り・通話の `caps` の後) |
+| host → 見る側 | `{"type":"update","event":"caps","host":"0.4.5","extension":"0.4.5"}` (`extension` は host の隣の `extension\manifest.json` の版。読めなければ null) | チャネルが開いた直後と `hello` を受けたとき (首振り・通話の `caps` の後) |
 | 見る側 → host | `{"type":"update","action":"check"}` | 「更新を確認」を押した。確認中に重ねて来たものは捨てる |
 | host → 見る側 | `{"type":"update","event":"state","state","current","latest","message"}` (`state` は拡張への `update` と同じ: checking / latest / installed / deferred / failed / unsupported) | 確認の経過・結果。見る人全員へ |
 
