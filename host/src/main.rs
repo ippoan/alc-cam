@@ -157,12 +157,12 @@ fn main() {
                     let message = format!("見る人が上限 ({MAX_VIEWERS}) なので断りました");
                     out(Out::Peer { viewer_id, ok: false, message, closed: true })
                 }
+                // STUN は待たない: offer は答えが来た後の step が出す (既に見ている人の映像を止めない)
                 Some((rtsp_url, stun)) => match Viewer::new(&viewer_id, rtsp_url, stun, update_caps.clone()) {
-                    Ok((v, sdp)) => {
+                    Ok(v) => {
                         // 同じ viewer_id の入り直しなら前の分は畳まれる
                         let _ = hub.insert(&viewer_id, v);
-                        out(Out::SdpOffer { viewer_id: viewer_id.clone(), sdp });
-                        out(Out::Peer { viewer_id, ok: false, message: "offer を送信、answer 待ち".into(), closed: false });
+                        out(Out::Peer { viewer_id, ok: false, message: "STUN で外のアドレスを確認中".into(), closed: false });
                     }
                     Err(message) => out(Out::Peer { viewer_id, ok: false, message, closed: true }),
                 },

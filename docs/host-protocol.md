@@ -36,7 +36,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `ready` | `version` | 起動した。拡張は居る見る人ごとに `start` を送り直す (host が落ちて起動し直した時のため) |
 | `sdp_offer` | `viewer_id`, `sdp` | 拡張は cam-room へ `sdp_offer {viewer_id, sdp}` として送る (`viewer_id` が `""` なら付けない)。**候補は全部入っている (non-trickle)** |
 | `camera` | `ok`, `message` | カメラ (RTSP は 1 本) の状態 (受信中 / 再接続待ち / 前の host の終わり待ち)。文言に資格情報・宛先は入れない |
-| `peer` | `viewer_id`, `ok`, `message`, `closed` | その見る人との接続の状態 (answer 待ち / 接続 (P2P) / 失敗 / 離れた)。`closed: true` (0.4.7〜) は host がその人の PeerConnection を畳んだ (切れた・見る側が閉じた・繋がらなかった・answer が来なかった・上限で断った・`stop`)。拡張は見る人の一覧から外す (cam-room の `peer_left` が来ないまま切れた人を「見る人」に数え続けないため。同じ人が入り直せば `peer_joined` でまた足す)。古い拡張は `closed` を見ない |
+| `peer` | `viewer_id`, `ok`, `message`, `closed` | その見る人との接続の状態 (STUN で確認中 (0.4.8〜) / answer 待ち / 接続 (P2P) / 失敗 / 離れた)。`closed: true` (0.4.7〜) は host がその人の PeerConnection を畳んだ (切れた・見る側が閉じた・繋がらなかった・answer が来なかった・上限で断った・`stop`)。拡張は見る人の一覧から外す (cam-room の `peer_left` が来ないまま切れた人を「見る人」に数え続けないため。同じ人が入り直せば `peer_joined` でまた足す)。古い拡張は `closed` を見ない |
 | `log` | `message` | 診断用 |
 | `restart` | `message` | (0.4.6〜) 自己更新で exe を入れ替えたので、見る人が居ない今のうちに TEARDOWN して終わる。拡張は待たずに起動し直す (古い拡張は知らない type を捨て、落ちたものとして 1 秒後に起動し直す) |
 | `update` | `state`, `current`, `latest`, `message`, `extension_deferred` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は見る人が居ないときに `restart` して新しい exe で起動し直す、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた (拡張は 2 分後に確認し直す) |
@@ -46,8 +46,11 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 見る人ごと (`start` 1 回ぶん、`host/src/peer.rs`):
 
 1. カメラへ向かう経路で LAN の IP を決め、その IP の UDP を 1 本開く (見る人ごとに別の UDP)
-2. STUN で外から見えるアドレスを 1 回聞く (取れなければ LAN 内だけで繋がる)
-3. host 候補 + srflx 候補を入れた offer (映像 H.264 sendonly + 音声 PCMU sendrecv + データチャネル `ptz`) を作って返す。
+2. STUN で外から見えるアドレスを 1 回聞く (取れなければ LAN 内だけで繋がる)。0.4.8 から、聞くのは 1. の UDP の写しを持った
+   別スレッドで、`start` の処理は答えを待たずに戻り `peer` (STUN で外のアドレスを確認中) を返す。答え (最大 1.5 秒) を待つ間も
+   既に見ている人の映像・ICE は止まらない (0.4.7 までは main の巡が止まり、見ている人が途切れとみなしてつなぎ直していた。
+   Refs ippoan/alc-app#831)。srflx 候補は NAT がローカルの port ごとに付けた対応なので、別の UDP で聞いた答えは使わない
+3. 答えが来たら (取れなかったときも) host 候補 + srflx 候補を入れた offer (映像 H.264 sendonly + 音声 PCMU sendrecv + データチャネル `ptz`) を作って返す。
    音声は映像と同じ stream id (`alc-cam`) なので、`event.streams[0]` を video に付けるだけの見る側でも映像は変わらない
 4. answer を受け、ICE が繋がったら H.264 をそのまま (再エンコードなし) 送る。カメラの音は PCMU 20ms ごと (下の「音声」)
 5. `stop` / 切断 (ICE の Disconnected、見る側が PeerConnection を閉じた = DTLS の close_notify・SCTP が切れた) / offer から 30 秒 answer が来ない /
