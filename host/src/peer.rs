@@ -7,6 +7,8 @@
 //! 映像と同じ stream id にするので、古い見る側 (`event.streams[0]` を video に付けるだけ) も映像はそのまま出る。
 //! 首振り・通話・自己更新の合図用にデータチャネル `ptz` を 1 本だけ offer に足す (中身は JSON 文字列。`ptz.rs` / `talk.rs` / `remote.rs`)。
 //! チャネルが開いたら `caps` を 3 通送る。見る側の `{"type":"hello"}` でも送り直す (取りこぼしの取り戻し、0.4.7〜)。
+//! 繋がった直後の GOP はチャネルが開いてから流す (`hub`、0.4.10〜)。繋がってからチャネルが開くまでの時間と、
+//! 切れたときの理由 (str0m のイベント・最後の受信からの経過) を拡張へ `log` で返す (Refs ippoan/alc-app#838)。
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -32,6 +34,10 @@ const MAX_MIC: usize = 50;
 /// (見る側が answer を返す前に居なくなり、cam-room の `peer_left` も来ないと、待ち続けて見る人の数に残るため)
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// 1 巡で 1 人ぶん処理する受信の上限。溜まっている分はまとめて読むが、1 人が巡を独り占めしないよう上限を付ける
+/// (0.4.9 までは 1 巡 1 datagram で、見る人が多いと STUN・SCTP の返事が巡の数だけ遅れた)
+const MAX_RECV: usize = 32;
+
 pub struct Viewer {
     /// cam-room の DO が付けた viewer_id (host → 拡張のメッセージに付けて返す)
     id: String,
@@ -53,6 +59,15 @@ pub struct Viewer {
     offered_at: Instant,
     answered_at: Option<Instant>,
     connected: bool,
+    /// ICE/DTLS が繋がった時刻 (チャネルが開くまでの時間と、切れたときの診断に使う)
+    connected_at: Option<Instant>,
+    /// 最後に UDP を受けた時刻と、そのうち STUN (見る側の consent・keepalive) の時刻 (切れたときの診断)
+    last_recv: Option<Instant>,
+    last_stun: Option<Instant>,
+    /// 受けた datagram の数 (テストと診断)
+    received: u64,
+    /// 受信を待たずに読む (2 つ目以降の datagram) 状態にしてある
+    nonblocking: bool,
     /// データチャネル `ptz` (開いてから)
     ptz: Option<ChannelId>,
     /// チャネルが開いたら送る自己更新の `caps` (`remote::caps`)
@@ -105,6 +120,11 @@ impl Viewer {
             offered_at: Instant::now(),
             answered_at: None,
             connected: false,
+            connected_at: None,
+            last_recv: None,
+            last_stun: None,
+            received: 0,
+            nonblocking: false,
             ptz: None,
             update_caps,
             inbox: Vec::new(),
@@ -163,13 +183,53 @@ impl Viewer {
         }
     }
 
-    /// 1 巡ぶん進める (UDP は最大 `max_wait` 待つ)。`Ok(false)` は相手が切れた (畳んでよい)
+    /// 1 巡ぶん進める (UDP は最大 `max_wait` 待つ)。`Err` は相手が切れた・繋がらなかった (畳む。理由つき)。
+    /// 溜まっている受信は [`MAX_RECV`] までまとめて処理する (2 つ目以降は待たない)。
     /// STUN の答え待ちの間は答えを覗くだけで戻る (UDP は STUN のスレッドが読んでいるので触らない)
-    pub fn step(&mut self, max_wait: Duration, out: &mut dyn FnMut(Out)) -> Result<bool, String> {
+    pub fn step(&mut self, max_wait: Duration, out: &mut dyn FnMut(Out)) -> Result<(), String> {
         if !self.poll_gathering(out)? {
-            return Ok(true);
+            return Ok(());
         }
+        let mut handled = 0;
+        loop {
+            let timeout = self.drain(out)?;
+            if handled >= MAX_RECV {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if timeout <= now {
+                // str0m の時計を進める (STUN の再送・keepalive)。受信は次の回で
+                self.rtc.handle_input(Input::Timeout(now)).map_err(|e| e.to_string())?;
+                handled += 1;
+                continue;
+            }
+            // 1 つ目は最大 max_wait 待つ。2 つ目以降は溜まっている分だけ (待たない)
+            let wait = if handled == 0 { (timeout - now).min(max_wait) } else { Duration::ZERO };
+            match self.recv(wait)? {
+                Some(Got::Data(at, source, n)) => {
+                    // 読めない datagram は捨てる (次を読む)
+                    if let Ok(contents) = self.buf[..n].try_into() {
+                        let input = Input::Receive(at, Receive { proto: Protocol::Udp, source, destination: self.local, contents });
+                        self.rtc.handle_input(input).map_err(|e| e.to_string())?;
+                    }
+                    handled += 1;
+                }
+                Some(Got::Skip) => handled += 1,
+                None if handled == 0 => {
+                    self.rtc.handle_input(Input::Timeout(Instant::now())).map_err(|e| e.to_string())?;
+                    self.drain(out)?;
+                    return Ok(());
+                }
+                None => {
+                    self.drain(out)?;
+                    return Ok(());
+                }
+            }
+        }
+    }
 
+    /// str0m の出力を出し切る (送信・イベント)。次に時計を進める時刻を返す
+    fn drain(&mut self, out: &mut dyn FnMut(Out)) -> Result<Instant, String> {
         let timeout = loop {
             match self.rtc.poll_output().map_err(|e| e.to_string())? {
                 Output::Timeout(t) => break t,
@@ -178,15 +238,29 @@ impl Viewer {
                 }
                 Output::Event(Event::Connected) => {
                     self.connected = true;
+                    self.connected_at = Some(Instant::now());
                     out(Out::Peer { viewer_id: self.id.clone(), ok: true, message: "接続 (P2P)".into(), closed: false });
                 }
-                Output::Event(Event::IceConnectionStateChange(IceConnectionState::Disconnected)) => return Ok(false),
+                Output::Event(Event::IceConnectionStateChange(IceConnectionState::Disconnected)) => {
+                    return Err(self.lost("ICE が Disconnected (str0m: 見る側と STUN が通らなくなった)"));
+                }
+                // 繋がった後の ICE の揺れ (選んだ組が落ちて探し直す等) は診断に残す
+                Output::Event(Event::IceConnectionStateChange(state)) if self.connected => {
+                    let message = format!("見る人 {}: ICE {state:?} ({})", self.id, self.since());
+                    out(Out::Log { message });
+                }
                 // 見る側が PeerConnection を閉じた (DTLS の close_notify・SCTP が切れた)。この後 ICE の Disconnected は来ない
-                Output::Event(Event::Closed) => return Ok(false),
+                Output::Event(Event::Closed) => return Err(self.lost("見る側が閉じた (str0m: Closed)")),
                 Output::Event(Event::ChannelOpen(id, label)) if label == "ptz" => {
                     self.ptz = Some(id);
                     let caps = self.update_caps.clone();
                     self.send_caps(&caps);
+                    let message = match self.connected_at {
+                        Some(t) => format!("接続 (P2P)・チャネルまで {} ms", t.elapsed().as_millis()),
+                        None => "接続 (P2P)・チャネルが先に開いた".into(),
+                    };
+                    out(Out::Log { message: format!("見る人 {}: {message}", self.id) });
+                    out(Out::Peer { viewer_id: self.id.clone(), ok: true, message, closed: false });
                 }
                 Output::Event(Event::MediaData(d)) if Some(d.mid) == self.audio_mid && d.params.spec().codec == Codec::PCMU => {
                     if self.mic.len() < MAX_MIC {
@@ -201,35 +275,55 @@ impl Viewer {
             }
         };
         if !self.rtc.is_alive() {
-            return Ok(false);
+            return Err(self.lost("str0m が止まった (is_alive が false)"));
         }
         if !self.connected && self.answered_at.is_some_and(|t| t.elapsed() > CONNECT_TIMEOUT) {
-            return Err("見る側と繋がりませんでした (NAT 越えに失敗した可能性)".into());
+            return Err(self.lost("見る側と繋がりませんでした (NAT 越えに失敗した可能性)"));
         }
         if self.pending.is_some() && self.offered_at.elapsed() > CONNECT_TIMEOUT {
             return Err("見る側から answer が来ませんでした".into());
         }
+        Ok(timeout)
+    }
 
-        let now = Instant::now();
-        let wait = timeout.saturating_duration_since(now).min(max_wait);
-        if wait.is_zero() {
-            self.rtc.handle_input(Input::Timeout(now)).map_err(|e| e.to_string())?;
-            return Ok(true);
+    /// UDP を 1 つ読む (最大 `wait`。0 なら溜まっている分だけ)。何も無ければ `None`
+    fn recv(&mut self, wait: Duration) -> Result<Option<Got>, String> {
+        let nonblocking = wait.is_zero();
+        if nonblocking != self.nonblocking {
+            self.socket.set_nonblocking(nonblocking).map_err(|e| e.to_string())?;
+            self.nonblocking = nonblocking;
         }
-        self.socket.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
+        if !nonblocking {
+            self.socket.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
+        }
         self.buf.resize(2000, 0);
-        let input = match self.socket.recv_from(&mut self.buf) {
+        match self.socket.recv_from(&mut self.buf) {
             Ok((n, source)) => {
-                let Ok(contents) = self.buf[..n].try_into() else { return Ok(true) };
-                Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination: self.local, contents })
+                let now = Instant::now();
+                self.received += 1;
+                self.last_recv = Some(now);
+                // RFC 7983: 先頭 0〜3 は STUN
+                if self.buf.first().is_some_and(|b| *b < 4) {
+                    self.last_stun = Some(now);
+                }
+                Ok(Some(Got::Data(now, source, n)))
             }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Input::Timeout(Instant::now()),
-            // Windows は相手の port が閉じていると ConnectionReset を返す。致命ではない
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return Ok(true),
-            Err(e) => return Err(format!("UDP の受信に失敗 ({})", e.kind())),
-        };
-        self.rtc.handle_input(input).map_err(|e| e.to_string())?;
-        Ok(true)
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(None),
+            // Windows は相手の port が閉じていると ConnectionReset を返す。致命ではない (次を読む)
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => Ok(Some(Got::Skip)),
+            Err(e) => Err(format!("UDP の受信に失敗 ({})", e.kind())),
+        }
+    }
+
+    /// 切れた・畳む理由に、繋がってからの時間と最後の受信からの経過を足す (拡張の `peer` の `message` に入る)
+    fn lost(&self, what: &str) -> String {
+        format!("{what} ({})", self.since())
+    }
+
+    fn since(&self) -> String {
+        let ago = |t: Option<Instant>| t.map_or("なし".to_string(), |t| format!("{:.1} 秒前", t.elapsed().as_secs_f32()));
+        let up = self.connected_at.map_or("未接続".to_string(), |t| format!("接続から {} 秒", t.elapsed().as_secs()));
+        format!("{up}・最後の受信 {}・最後の STUN {}・受信 {} 個", ago(self.last_recv), ago(self.last_stun), self.received)
     }
 
     pub fn take_mic(&mut self) -> Vec<Vec<u8>> {
@@ -255,9 +349,21 @@ impl Viewer {
     }
 }
 
+/// UDP を 1 つ読んだ結果 (`Viewer::recv`)
+enum Got {
+    /// `buf[..n]` に入った (受けた時刻・送り元)
+    Data(Instant, SocketAddr, usize),
+    /// 読めたが中身は無い (Windows の ConnectionReset)
+    Skip,
+}
+
 impl Sink for Viewer {
     fn is_connected(&self) -> bool {
         self.connected
+    }
+
+    fn channel_open(&self) -> bool {
+        self.ptz.is_some()
     }
 
     fn write(&mut self, f: &Frame) -> Result<(), String> {
@@ -368,7 +474,7 @@ mod tests {
             assert!(Instant::now() < deadline, "offer が出ません");
             let gathering = v.is_gathering();
             let t = Instant::now();
-            assert!(v.step(Duration::from_millis(5), &mut |m| if let Out::SdpOffer { sdp: s, .. } = m { sdp = Some(s) }).unwrap());
+            v.step(Duration::from_millis(5), &mut |m| if let Out::SdpOffer { sdp: s, .. } = m { sdp = Some(s) }).unwrap();
             if gathering {
                 assert!(t.elapsed() < Duration::from_millis(50), "答え待ちの step が止まった: {:?}", t.elapsed());
             }
@@ -429,6 +535,39 @@ mod tests {
         assert_eq!(srflx.len(), 1, "{sdp}");
         // NAT の対応はローカルの port ごと: 見る人の UDP 自身の port で引いた結果であること
         assert!(srflx[0].contains(&format!("203.0.113.5 {local} typ srflx")), "{sdp}");
+    }
+
+    #[test]
+    fn step_reads_queued_datagrams_together_up_to_a_limit() {
+        crypto();
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = silent.local_addr().unwrap().to_string();
+        let mut v = Viewer::new("v1", "rtsp://127.0.0.1:554/stream2", &server, String::new()).unwrap();
+        offer_of(&mut v);
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dest = v.local;
+        let send = |n: usize| {
+            for _ in 0..n {
+                // どの種類 (RFC 7983) にも当たらない datagram。数えて捨てる
+                peer.send_to(&[0xff; 8], dest).unwrap();
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        // 溜まっている分は 1 巡でまとめて読む (0.4.9 までは 1 巡 1 個)
+        send(10);
+        let before = v.received;
+        v.step(Duration::from_millis(5), &mut |_| {}).unwrap();
+        assert_eq!(v.received - before, 10);
+        // 1 人が巡を独り占めしないよう上限まで。残りは次の巡
+        send(MAX_RECV + 5);
+        let before = v.received;
+        v.step(Duration::from_millis(5), &mut |_| {}).unwrap();
+        let first = v.received - before;
+        assert!(first <= MAX_RECV as u64 && first >= MAX_RECV as u64 - 2, "{first}");
+        v.step(Duration::from_millis(5), &mut |_| {}).unwrap();
+        assert_eq!(v.received - before, MAX_RECV as u64 + 5);
+        assert!(v.last_stun.is_none() && v.last_recv.is_some());
+        assert!(v.since().contains("最後の STUN なし"), "{}", v.since());
     }
 
     #[test]

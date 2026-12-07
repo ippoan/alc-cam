@@ -160,7 +160,10 @@ fn main() {
                 // STUN は待たない: offer は答えが来た後の step が出す (既に見ている人の映像を止めない)
                 Some((rtsp_url, stun)) => match Viewer::new(&viewer_id, rtsp_url, stun, update_caps.clone()) {
                     Ok(v) => {
-                        // 同じ viewer_id の入り直しなら前の分は畳まれる
+                        // 同じ viewer_id の入り直しなら前の分は畳まれる (見る側の前の PeerConnection は consent が切れて failed になる。診断に残す)
+                        if hub.contains(&viewer_id) {
+                            out(Out::Log { message: format!("見る人 {viewer_id}: 入り直し (前の PeerConnection を畳んで作り直す)") });
+                        }
                         let _ = hub.insert(&viewer_id, v);
                         out(Out::Peer { viewer_id, ok: false, message: "STUN で外のアドレスを確認中".into(), closed: false });
                     }
@@ -259,16 +262,26 @@ fn main() {
             let per = MAX_WAIT / hub.len() as u32;
             for viewer_id in hub.ids() {
                 let Some(v) = hub.get_mut(&viewer_id) else { continue };
-                let message = match v.step(per, &mut out) {
-                    Ok(true) => continue,
-                    Ok(false) => "切断されました".to_string(),
-                    Err(e) => e,
-                };
+                let Err(message) = v.step(per, &mut out) else { continue };
                 hub.remove(&viewer_id);
                 changes.extend(floor.forget(&viewer_id));
+                out(Out::Log { message: format!("見る人 {viewer_id}: 畳みました: {message}") });
                 out(Out::Peer { viewer_id, ok: false, message, closed: true });
             }
-            for (viewer_id, _, message) in hub.flush_connected() {
+            // GOP はチャネルが開いてから (か繋がって 2 秒後に)、少しずつ流す (`hub`)
+            let flushed = hub.flush_connected(Instant::now());
+            for s in flushed.started {
+                let why = if s.channel_open { "チャネルが開いた" } else { "チャネルが開かないまま 2 秒" };
+                let message = format!(
+                    "見る人 {}: GOP を流し始め ({why}・接続から {} ms): {} フレーム {} バイト",
+                    s.viewer_id,
+                    s.waited.as_millis(),
+                    s.frames,
+                    s.bytes
+                );
+                out(Out::Log { message });
+            }
+            for (viewer_id, _, message) in flushed.failed {
                 changes.extend(floor.forget(&viewer_id));
                 out(Out::Peer { viewer_id, ok: false, message, closed: true });
             }
