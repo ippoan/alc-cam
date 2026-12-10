@@ -439,6 +439,8 @@ const viewerCount = () => [...relays.values()].reduce((n, r) => n + r.viewers.si
 
 // 担当カメラの取得の失敗・配らないカメラ (写しのまま配信を続けるときの添え書き)
 let configNote = '';
+// 最後の担当カメラの取得が失敗した (カメラが 0 台のとき、取れなかったのか本当に無いのかを分ける)
+let configFailed = false;
 
 /**
  * 配る先を決める。cams は配るカメラ (順位の順)、決まらなければ wait に理由。
@@ -469,9 +471,15 @@ async function resolve() {
   return { enabled: s.enabled, cams: [], known: [], wait: '担当カメラ待ち (点呼の画面を開くと届きます)' };
 }
 
+/**
+ * カメラが 1 台も無い PC (運行管理者席など)。配信しないのは正常なので警告色にしない
+ * (この PC でも画面共有のマウス操作 (cam_pointer) は使える)。取得の失敗・パスワード待ちは警告のまま
+ */
+const noCameraPc = (r) => !r.known.length && !configFailed;
+
 /** 配るカメラの名前 (状態の「担当カメラ」の欄) */
 function configLabel(r) {
-  if (r.wait && !r.cams.length) return [configNote || r.wait, 'warn'];
+  if (r.wait && !r.cams.length) return [configNote || r.wait, noCameraPc(r) ? '' : 'warn'];
   const names = r.cams.map((c) => c.name).join('・');
   const head = r.cams.length > 1 ? `${r.cams.length} 台: ${names}` : names;
   return configNote ? [`${head} (${configNote})`, 'warn'] : [head, 'ok'];
@@ -513,7 +521,7 @@ async function sync() {
   for (const [id, relay] of ordered) relays.set(id, relay);
   publishRelays();
   if (!r.enabled) return report({ signal: ['停止 (パネルで開始)', ''] });
-  if (!r.cams.length) return report({ signal: ['担当カメラ待ち', 'warn'] });
+  if (!r.cams.length) return report({ signal: noCameraPc(r) ? ['配るカメラなし', ''] : ['担当カメラ待ち', 'warn'] });
 }
 
 const resync = () =>
@@ -531,6 +539,8 @@ async function refreshConfig() {
   try {
     const r = await fetchMine(s.apiUrl, t);
     configNote = r.cameras.length ? r.skipped.join(' / ') : r.reason;
+    // 0 台でも、紐づいているのに配れないカメラ (RTSP 未設定等) があれば警告
+    configFailed = !r.cameras.length && r.skipped.length > 0;
     // パスワードを先に置く (local の変更で動く resync が新旧の混ざった設定を読まないように)
     await chrome.storage.session.set({ [PASSWORDS_KEY]: r.passwords });
     await chrome.storage.session.remove(LEGACY_PASSWORD_KEY);
@@ -538,6 +548,7 @@ async function refreshConfig() {
     if (r.cameras.length) await chrome.storage.local.remove(LEGACY_KEYS);
   } catch (e) {
     configNote = `${e.message}。前の設定のまま`;
+    configFailed = true;
     noteError(configNote);
   }
   await resync();
