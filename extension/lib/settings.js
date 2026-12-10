@@ -12,14 +12,21 @@ export const DEFAULTS = {
   stun: 'stun.l.google.com:19302',
   // パネルの「停止」で false。既定は配信する (担当カメラが決まっていれば Chrome の起動と同時に繋ぐ)
   enabled: true,
-  /** @type {null | {id: string, name: string, rank?: number, rtsp: {host: string, port: number, path: string, username: string}}} */
+  /**
+   * 担当カメラの写し (並びは順位の順。1 PC で複数のカメラを配る、0.5.0〜)
+   * @type {{id: string, name: string, rank?: number, rtsp: {host: string, port: number, path: string, username: string}}[]}
+   */
+  cameras: [],
+  /** 0.4.x までの担当カメラ (1 台) の写し。cameras が空の間だけ読み、次に引けたら消す */
   camera: null,
   // 待機 (上位の端末が配信中) から入り直すまで (これ〜2 倍の乱数)。画面は無い上書き (e2e が短くする)
   standbyRetryMs: 30_000,
 };
 
 export const STATUS_KEY = 'status';
-export const PASSWORD_KEY = 'rtspPassword';
+// カメラ id → RTSP のパスワード (0.5.0〜)。0.4.x の 1 台ぶん (rtspPassword) は拡張の読み込み直しで session ごと消える
+export const PASSWORDS_KEY = 'rtspPasswords';
+export const LEGACY_PASSWORD_KEY = 'rtspPassword';
 // v0.3.0 までの手入力 (rtspUrl はパスワードを含むのでディスクに残さない)。DB から引けたら消す
 export const LEGACY_KEYS = ['siteId', 'rtspUrl'];
 

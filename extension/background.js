@@ -23,6 +23,11 @@
 // 担当カメラの写し (パスワード以外) は storage.local、パスワードは storage.session (メモリ) に置くので、
 // 鍵が切れても・service worker が止まっても配信は続く。v0.3.0 の手入力の設定は DB から引けるまでの間だけ使い、引けたら消す。
 //
+// 複数のカメラ (0.5.0〜): 担当カメラが何台でも、1 台ごとに cam-room の接続 1 本と host (= RTSP 1 本) 1 プロセスを持つ
+// (Relay をカメラ id ごとに 1 つ)。host は 1 プロセス 1 カメラのまま (排他の印・自己更新・TEARDOWN がプロセス単位)。
+// 状態の上位の欄 (assigned・rank・standby・host・signal・camera・viewers) は先頭 (最上位) のカメラのもの (0.4.x と同じ形)、
+// 全部のカメラは cameras に並べる。NVR のようにカメラが同じ host:port でパスだけ違っても、印はパスごと (host/src/lock.rs)。
+//
 // 配信担当の順位: 担当カメラの rank (1 = 主) を cam-room に ?rank= で付ける。上位の端末が配信中なら cam-room が閉じて
 // (4011 / 上位が来たら 4010) 待機に回り、30〜60 秒おきに入り直す (lib/signaling.js)。状態の rank / standby で見える。
 //
@@ -39,7 +44,7 @@
 import { HOST_NAME, Host } from './lib/host.js';
 import { CamRoom } from './lib/signaling.js';
 import { CONTROL_ACTIONS, fetchMine, fromPwa, parseTokenMessage, redactRtsp, rtspUrl, tokenSub } from './lib/config.js';
-import { LEGACY_KEYS, PASSWORD_KEY, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
+import { LEGACY_KEYS, LEGACY_PASSWORD_KEY, PASSWORDS_KEY, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
 
 const ALARM = 'alc-cam-watchdog';
 // cam-room に入れてから host (RTSP) を起動するまで。同位・上位の端末が配信中だと cam-room は受け入れてすぐ 4011 で
@@ -77,16 +82,26 @@ const liveToken = () => (token && token.exp > Date.now() ? token.value : '');
 
 // ---- 状態 (パネルが storage.session を読む) -------------------------------
 
+/** カメラ 1 台ぶんの状態 (cameras の 1 行。上位の欄には先頭のカメラのものを写す) */
+const idleCamera = () => ({
+  signal: ['停止', ''],
+  host: ['停止', ''],
+  camera: ['-', ''],
+  /** @type {{ok: boolean, message: string}[]} */
+  viewers: [],
+  standby: false,
+});
+
 const status = {
   /** 鍵の期限 (ミリ秒) と sub。鍵そのものは書かない */
   tokenExp: 0,
   tokenSub: '',
   config: ['-', ''],
-  /** 配っている (配る) 担当カメラ。決まっていなければ null */
+  /** 配っている (配る) 担当カメラ。決まっていなければ null。複数なら先頭 (最上位) */
   assigned: null,
-  /** 担当カメラの配信の順位 (1 = 主)。順位を知らない (手入力・古い ingest) なら 0 */
+  /** 担当カメラの配信の順位 (1 = 主)。順位を知らない (手入力・古い ingest) なら 0。複数なら先頭のカメラの */
   rank: 0,
-  /** 上位の端末が配信中で、cam-room に入れず待っている */
+  /** 上位の端末が配信中で、cam-room に入れず待っている (先頭のカメラ) */
   standby: false,
   /** host の版 (起動したか更新の確認で分かったら) */
   hostVersion: '',
@@ -95,6 +110,11 @@ const status = {
   camera: ['-', ''],
   /** @type {{ok: boolean, message: string}[]} */
   viewers: [],
+  /**
+   * 担当カメラ全部 (0.5.0〜)。並びは順位の順
+   * @type {{id: string, name: string, rank: number, standby: boolean, signal: [string, string], host: [string, string], camera: [string, string], viewers: {ok: boolean, message: string}[]}[]}
+   */
+  cameras: [],
   update: ['-', ''],
   /** 最後の更新確認の結果 (host の update の state か 'error') と時刻 (ミリ秒) */
   updateState: '',
@@ -110,11 +130,27 @@ function report(patch) {
   chrome.storage.session.set({ [STATUS_KEY]: status }).catch((e) => console.warn('storage.session', e));
 }
 
+/** 中継 (カメラごと) の状態を cameras に並べ、先頭のものを上位の欄 (0.4.x と同じ形) に写す */
+function publishRelays() {
+  const cams = [...relays.values()].map((r) => ({ id: r.settings.siteId, name: r.settings.name, rank: r.settings.rank || 0, ...r.state, viewers: r.state.viewers.map((v) => ({ ...v })) }));
+  const head = cams[0] ?? { ...idleCamera() };
+  report({
+    cameras: cams,
+    standby: head.standby,
+    signal: head.signal,
+    host: head.host,
+    camera: head.camera,
+    viewers: head.viewers,
+  });
+}
+
 // ---- 中継 -----------------------------------------------------------------
 
 class Relay {
   constructor(s) {
     this.settings = s;
+    /** このカメラの状態 (status.cameras の 1 行) */
+    this.state = idleCamera();
     /** viewer_id → 映像の状態 {ok, message} */
     this.viewers = new Map();
     this.host = null;
@@ -129,20 +165,31 @@ class Relay {
           // 待機へ移った (4011 / 4010): host を止めてカメラへ TEARDOWN。配信は上位の端末が持つ
           if (this.host || this.warmTimer) {
             this.stopHost();
-            report({ host: ['停止 (待機中)', ''], camera: ['-', ''] });
+            this.set({ host: ['停止 (待機中)', ''], camera: ['-', ''] });
           }
-          return report({ standby: true, signal: [detail, 'ok'] });
+          return this.set({ standby: true, signal: [detail, 'ok'] });
         }
         if (state === 'open') this.warmHostSoon();
         const label = { connecting: '接続中…', open: '接続済み', closed: '切断' }[state];
-        report({ standby: false, signal: [detail ? `${label} (${detail})` : label, state === 'open' ? 'ok' : state === 'closed' ? 'warn' : ''] });
+        this.set({ standby: false, signal: [detail ? `${label} (${detail})` : label, state === 'open' ? 'ok' : state === 'closed' ? 'warn' : ''] });
       },
       onMessage: (msg) => this.onRoom(msg),
     });
   }
 
+  /** このカメラの状態を変えて、パネルと点呼の画面へ出す */
+  set(patch) {
+    Object.assign(this.state, patch);
+    publishRelays();
+  }
+
+  /** エラーの添え書きにカメラの名前を付ける */
+  note(message) {
+    noteError(`${this.settings.name}: ${message}`);
+  }
+
   start() {
-    report({ host: ['停止 (cam-room に入ってから起動)', ''], camera: ['-', ''], viewers: [] });
+    this.set({ host: ['停止 (cam-room に入ってから起動)', ''], camera: ['-', ''], viewers: [] });
     this.room.start();
   }
 
@@ -160,17 +207,17 @@ class Relay {
     this.warmTimer = null;
     if (this.host) return;
     this.hostReady = false;
-    report({ host: ['起動中…', ''] });
+    this.set({ host: ['起動中…', ''] });
     this.host = new Host({
       config: { rtsp_url: this.settings.rtspUrl, stun: this.settings.stun },
       onMessage: (msg) => this.onHost(msg),
       onDown: (reason, expected) => {
         this.hostReady = false;
         for (const v of this.viewers.values()) Object.assign(v, { ok: false, message: 'host 停止' });
-        if (expected) report({ host: ['起動し直し中 (自己更新)', ''] });
+        if (expected) this.set({ host: ['起動し直し中 (自己更新)', ''] });
         else {
-          report({ host: [`停止: ${reason}`, 'warn'] });
-          noteError(`host: ${reason}`);
+          this.set({ host: [`停止: ${reason}`, 'warn'] });
+          this.note(`host: ${reason}`);
         }
         this.renderViewers();
       },
@@ -222,7 +269,7 @@ class Relay {
         break;
       case 'error':
         console.warn('cam-room:', msg.message);
-        noteError(`cam-room: ${msg.message}`);
+        this.note(`cam-room: ${msg.message}`);
         break;
     }
   }
@@ -231,21 +278,22 @@ class Relay {
     switch (msg.type) {
       case 'ready':
         this.hostReady = true;
-        report({ host: [`起動 (v${msg.version})`, 'ok'], hostVersion: msg.version });
+        report({ hostVersion: msg.version });
+        this.set({ host: [`起動 (v${msg.version})`, 'ok'] });
         // 起動直後・host が落ちて起動し直したとき、見る人がまだ居れば offer を作らせる
         for (const id of this.viewers.keys()) this.host.send({ type: 'start', viewer_id: id });
         break;
       case 'restart':
         // 自己更新した exe で起動し直す (host はこの後 TEARDOWN して終わり、lib/host.js が待たずに起動し直す)
         console.log('[host]', msg.message);
-        report({ host: ['起動し直し中 (自己更新)', ''] });
+        this.set({ host: ['起動し直し中 (自己更新)', ''] });
         break;
       case 'sdp_offer':
         // viewer_id '' は v1 の部屋 (DO が宛先を 1 人と決めている)
         this.room.send(msg.viewer_id ? { type: 'sdp_offer', viewer_id: msg.viewer_id, sdp: msg.sdp } : { type: 'sdp_offer', sdp: msg.sdp });
         break;
       case 'camera':
-        report({ camera: [msg.message, msg.ok ? 'ok' : 'warn'] });
+        this.set({ camera: [msg.message, msg.ok ? 'ok' : 'warn'] });
         break;
       case 'peer': {
         const id = msg.viewer_id ?? '';
@@ -260,7 +308,7 @@ class Relay {
         break;
       }
       case 'log':
-        console.log('[host]', msg.message);
+        console.log(`[host ${this.settings.name}]`, msg.message);
         break;
       case 'update':
         reportUpdate(msg);
@@ -269,13 +317,12 @@ class Relay {
   }
 
   renderViewers() {
-    report({ viewers: [...this.viewers.values()].map((v) => ({ ...v })) });
+    this.set({ viewers: [...this.viewers.values()].map((v) => ({ ...v })) });
   }
 
   stop() {
     this.room.stop();
     this.stopHost();
-    report({ host: ['停止', ''], camera: ['-', ''], viewers: [] });
   }
 }
 
@@ -320,7 +367,7 @@ function reportUpdate(msg) {
 async function reloadIfUpdatedOnDisk(now = false) {
   try {
     const disk = await (await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' })).json();
-    if (disk.version === chrome.runtime.getManifest().version || (!now && relay?.viewers.size)) return;
+    if (disk.version === chrome.runtime.getManifest().version || (!now && viewerCount())) return;
     console.log(`拡張を v${disk.version} に読み込み直します`);
     chrome.runtime.reload();
   } catch (e) {
@@ -336,12 +383,15 @@ function updateFailed(label) {
 
 /** @returns {string} 何をしたか (点呼の画面に返す) */
 function checkHostUpdate() {
-  if (relay?.hostReady) {
-    relay.host.send({ type: 'update_check' });
-    return '確認を始めました (配信中の host)';
+  // カメラが複数でも、確認と exe の入れ替えは 1 つの host に任せる (同じ exe を 2 つの host が同時に入れ替えない)。
+  // 他の host は古い版のまま動き続け、次に起動し直したとき (待機・停止・Chrome の再起動・拡張の読み込み直し) に新しい exe で動く
+  const ready = [...relays.values()].find((r) => r.hostReady);
+  if (ready) {
+    ready.host.send({ type: 'update_check' });
+    return `確認を始めました (配信中の host: ${ready.settings.name})`;
   }
   // 配信の host が起動中: 次の回に回す
-  if (relay?.host) return 'host の起動中です。次の回 (6 時間ごと) か、少し待ってもう一度';
+  if ([...relays.values()].some((r) => r.host)) return 'host の起動中です。次の回 (6 時間ごと) か、少し待ってもう一度';
   const port = chrome.runtime.connectNative(HOST_NAME);
   const timer = setTimeout(() => {
     updateFailed('更新の確認が終わりません (中断)');
@@ -374,46 +424,92 @@ function checkHostUpdate() {
 
 // ---- 設定から繋ぐ (何度呼んでもよい) -------------------------------------
 
-let relay = null;
-let current = '';
+/** カメラ id → 中継。並びは担当カメラの順 (順位の順) */
+const relays = new Map();
+/** カメラ id → その中継を作った設定 (JSON)。同じなら繋ぎ直さない */
+const relayKeys = new Map();
 let chain = Promise.resolve();
 
-// 担当カメラの取得の失敗 (写しのまま配信を続けるときの添え書き)
+/** 全部のカメラの見る人の数 */
+const viewerCount = () => [...relays.values()].reduce((n, r) => n + r.viewers.size, 0);
+
+// 担当カメラの取得の失敗・配らないカメラ (写しのまま配信を続けるときの添え書き)
 let configNote = '';
 
-/** 配る先を決める。決まらなければ wait に理由 */
+/**
+ * 配る先を決める。cams は配るカメラ (順位の順)、決まらなければ wait に理由。
+ * known は担当と分かっているカメラ全部 (パスワード待ちも含む。状態の assigned に出す)
+ * @returns {Promise<{enabled: boolean, cams: object[], known: {id: string, name: string, rank: number}[], wait?: string}>}
+ */
 async function resolve() {
   const s = await loadSettings();
-  const base = { enabled: s.enabled, signalingUrl: s.signalingUrl, stun: s.stun, standbyRetryMs: s.standbyRetryMs };
-  if (s.camera) {
-    const pw = (await chrome.storage.session.get(PASSWORD_KEY))[PASSWORD_KEY];
-    if (pw === undefined) return { ...base, wait: `${s.camera.name}: パスワード待ち (点呼の画面から鍵が届くまで)` };
-    return { ...base, name: s.camera.name, siteId: s.camera.id, rank: s.camera.rank || 0, rtspUrl: rtspUrl(s.camera.rtsp, pw) };
+  const base = { signalingUrl: s.signalingUrl, stun: s.stun, standbyRetryMs: s.standbyRetryMs };
+  const cameras = s.cameras?.length ? s.cameras : s.camera ? [s.camera] : [];
+  if (cameras.length) {
+    const pws = (await chrome.storage.session.get(PASSWORDS_KEY))[PASSWORDS_KEY] ?? {};
+    const cams = [];
+    const waiting = [];
+    const known = cameras.map((c) => ({ id: c.id, name: c.name, rank: c.rank || 0 }));
+    for (const c of cameras) {
+      if (pws[c.id] === undefined) waiting.push(c.name);
+      else cams.push({ ...base, name: c.name, siteId: c.id, rank: c.rank || 0, rtspUrl: rtspUrl(c.rtsp, pws[c.id]) });
+    }
+    if (!cams.length) return { enabled: s.enabled, cams, known, wait: `${waiting.join('・')}: パスワード待ち (点呼の画面から鍵が届くまで)` };
+    return { enabled: s.enabled, cams, known };
   }
   const legacy = await chrome.storage.local.get(LEGACY_KEYS);
-  if (legacy.siteId && legacy.rtspUrl) return { ...base, name: `${legacy.siteId} (v0.3.0 の手入力。DB から引けたら切り替わります)`, siteId: legacy.siteId, rtspUrl: legacy.rtspUrl };
-  return { ...base, wait: '担当カメラ待ち (点呼の画面を開くと届きます)' };
+  if (legacy.siteId && legacy.rtspUrl) {
+    const name = `${legacy.siteId} (v0.3.0 の手入力。DB から引けたら切り替わります)`;
+    return { enabled: s.enabled, cams: [{ ...base, name, siteId: legacy.siteId, rtspUrl: legacy.rtspUrl }], known: [{ id: legacy.siteId, name, rank: 0 }] };
+  }
+  return { enabled: s.enabled, cams: [], known: [], wait: '担当カメラ待ち (点呼の画面を開くと届きます)' };
+}
+
+/** 配るカメラの名前 (状態の「担当カメラ」の欄) */
+function configLabel(r) {
+  if (r.wait && !r.cams.length) return [configNote || r.wait, 'warn'];
+  const names = r.cams.map((c) => c.name).join('・');
+  const head = r.cams.length > 1 ? `${r.cams.length} 台: ${names}` : names;
+  return configNote ? [`${head} (${configNote})`, 'warn'] : [head, 'ok'];
 }
 
 async function sync() {
-  const s = await resolve();
+  const r = await resolve();
+  const head = r.known[0];
   report({
     tokenExp: token?.exp ?? 0,
     tokenSub: token ? tokenSub(token.value) : '',
-    assigned: s.siteId ? { id: s.siteId, name: s.name } : null,
-    rank: s.rank || 0,
-    config: s.wait ? [configNote || s.wait, 'warn'] : [configNote ? `${s.name} (${configNote})` : s.name, configNote ? 'warn' : 'ok'],
+    assigned: head ? { id: head.id, name: head.name } : null,
+    rank: head?.rank || 0,
+    config: configLabel(r),
   });
-  const key = JSON.stringify(s);
-  if (key === current) return;
-  current = key;
-  relay?.stop();
-  relay = null;
-  report({ standby: false });
-  if (!s.enabled) return report({ signal: ['停止 (パネルで開始)', ''] });
-  if (s.wait) return report({ signal: ['担当カメラ待ち', 'warn'] });
-  relay = new Relay(s);
-  relay.start();
+  const want = r.enabled ? r.cams : [];
+  const keep = new Set(want.map((c) => c.siteId));
+  // 外れたカメラ・設定が変わったカメラの中継を畳む (変わっていないカメラはそのまま = 見ている人を切らない)
+  for (const [id, relay] of relays) {
+    const c = want.find((x) => x.siteId === id);
+    if (!keep.has(id) || relayKeys.get(id) !== JSON.stringify(c)) {
+      relay.stop();
+      relays.delete(id);
+      relayKeys.delete(id);
+    }
+  }
+  // 新しいカメラの中継を作る。並び (Map の挿入順) を担当カメラの順に揃える
+  const ordered = new Map();
+  for (const c of want) {
+    let relay = relays.get(c.siteId);
+    if (!relay) {
+      relay = new Relay(c);
+      relayKeys.set(c.siteId, JSON.stringify(c));
+      ordered.set(c.siteId, relay);
+      relay.start();
+    } else ordered.set(c.siteId, relay);
+  }
+  relays.clear();
+  for (const [id, relay] of ordered) relays.set(id, relay);
+  publishRelays();
+  if (!r.enabled) return report({ signal: ['停止 (パネルで開始)', ''] });
+  if (!r.cams.length) return report({ signal: ['担当カメラ待ち', 'warn'] });
 }
 
 const resync = () =>
@@ -422,7 +518,7 @@ const resync = () =>
     noteError(`繋ぎ直し: ${e.message}`);
   }));
 
-// 鍵で担当カメラを引き直す。変わっていれば resync が繋ぎ直す (同じなら今の接続のまま)
+// 鍵で担当カメラを引き直す。変わったカメラだけ resync が繋ぎ直す (同じなら今の接続のまま)
 /** @returns {Promise<{ok: boolean, message: string}>} */
 async function refreshConfig() {
   const t = liveToken();
@@ -430,16 +526,12 @@ async function refreshConfig() {
   const s = await loadSettings();
   try {
     const r = await fetchMine(s.apiUrl, t);
-    configNote = r.camera ? '' : r.reason;
-    if (r.camera) {
-      // パスワードを先に置く (local の変更で動く resync が新旧の混ざった設定を読まないように)
-      await chrome.storage.session.set({ [PASSWORD_KEY]: r.password });
-      await chrome.storage.local.set({ camera: r.camera });
-      await chrome.storage.local.remove(LEGACY_KEYS);
-    } else {
-      await chrome.storage.session.remove(PASSWORD_KEY);
-      await chrome.storage.local.set({ camera: null });
-    }
+    configNote = r.cameras.length ? r.skipped.join(' / ') : r.reason;
+    // パスワードを先に置く (local の変更で動く resync が新旧の混ざった設定を読まないように)
+    await chrome.storage.session.set({ [PASSWORDS_KEY]: r.passwords });
+    await chrome.storage.session.remove(LEGACY_PASSWORD_KEY);
+    await chrome.storage.local.set({ cameras: r.cameras, camera: null });
+    if (r.cameras.length) await chrome.storage.local.remove(LEGACY_KEYS);
   } catch (e) {
     configNote = `${e.message}。前の設定のまま`;
     noteError(configNote);

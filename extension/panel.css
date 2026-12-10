@@ -23,3 +23,6 @@ button.running { background: transparent; color: var(--accent); }
 .warn { color: var(--warn); }
 .note { margin: 0 0 8px; color: var(--muted); }
 button.small { padding: 0 8px; font-size: 12px; }
+
+#cams section { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 6px; }
+#cams h2 { font-size: 14px; margin: 0 0 4px; }
