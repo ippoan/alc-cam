@@ -47,7 +47,24 @@ pub struct Release {
     pub version: String,
     pub host_sha256: String,
     pub extension_sha256: String,
+    /// 32 ビット・Windows 7 向けの host (`alc-cam-host-x86.exe`、0.5.5〜)。それより前の Release には無い
+    #[serde(default)]
+    pub host_x86_sha256: String,
 }
+
+impl Release {
+    /// この host が落とす exe の名前と SHA256 (32 ビットの host は x86 の exe。無い版は空)
+    fn host_asset(&self, x86: bool) -> (&'static str, &str) {
+        if x86 {
+            ("alc-cam-host-x86.exe", &self.host_x86_sha256)
+        } else {
+            ("alc-cam-host.exe", &self.host_sha256)
+        }
+    }
+}
+
+/// この host が 32 ビット (Windows 7 の 32 ビット版の PC 向け。`i686-win7-windows-msvc`)
+const X86: bool = cfg!(target_arch = "x86");
 
 #[derive(Debug, PartialEq)]
 pub enum Part {
@@ -144,11 +161,19 @@ fn download(fetch: &impl Fetch, rel: &Release, name: &str, sha: &str, limit: u64
 }
 
 fn update_host(fetch: &impl Fetch, rel: &Release, exe: &Path, rename: Rename) -> Result<(), String> {
+    update_host_as(fetch, rel, exe, rename, X86)
+}
+
+fn update_host_as(fetch: &impl Fetch, rel: &Release, exe: &Path, rename: Rename, x86: bool) -> Result<(), String> {
+    let (name, sha) = rel.host_asset(x86);
+    if sha.trim().is_empty() {
+        return Err(format!("v{} には {name} がありません (今の版のまま)", rel.version));
+    }
     // 前の確認で入れ替え済み (動いているのは古い版のまま、次の起動から): 落とし直さない
-    if fs::read(exe).is_ok_and(|b| sha256_hex(&b).eq_ignore_ascii_case(rel.host_sha256.trim())) {
+    if fs::read(exe).is_ok_and(|b| sha256_hex(&b).eq_ignore_ascii_case(sha.trim())) {
         return Ok(());
     }
-    let bin = download(fetch, rel, "alc-cam-host.exe", &rel.host_sha256, MAX_EXE)?;
+    let bin = download(fetch, rel, name, sha, MAX_EXE)?;
     replace_with(exe, &bin, rename).map_err(|e| format!("host の入れ替えに失敗 (今の版のまま): {e}"))
 }
 
@@ -802,5 +827,45 @@ mod tests {
         assert_eq!(&zip[..2], b"PK");
         assert!(gh.get(&asset_url("0.2.0", "no-such-file"), MAX_JSON).unwrap_err().contains("404"));
         assert!(gh.get(&asset_url("0.2.0", "alc-cam-windows.zip"), 16).unwrap_err().contains("大きすぎ"));
+    }
+
+    #[test]
+    fn x86_host_takes_the_x86_exe() {
+        let (d, exe) = site("x86");
+        let rel = Release {
+            version: "0.5.5".into(),
+            host_sha256: sha256_hex(b"x64"),
+            extension_sha256: String::new(),
+            host_x86_sha256: sha256_hex(b"x86"),
+        };
+        let fake = Fake {
+            files: HashMap::from([
+                (asset_url("0.5.5", "alc-cam-host.exe"), b"x64".to_vec()),
+                (asset_url("0.5.5", "alc-cam-host-x86.exe"), b"x86".to_vec()),
+            ]),
+            asked: RefCell::default(),
+        };
+        let rename = |a: &Path, b: &Path| fs::rename(a, b);
+        update_host_as(&fake, &rel, &exe, &rename, true).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"x86");
+        assert_eq!(*fake.asked.borrow(), [asset_url("0.5.5", "alc-cam-host-x86.exe")]);
+        // 64 ビットの host は今までどおり alc-cam-host.exe
+        update_host_as(&fake, &rel, &exe, &rename, false).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"x64");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn x86_host_keeps_its_version_when_the_release_has_no_x86_exe() {
+        let (d, exe) = site("x86-none");
+        // 0.5.4 までの Release (alc-cam.json に host_x86_sha256 が無い)
+        let rel: Release = serde_json::from_str(r#"{"version":"0.5.4","host_sha256":"aa","extension_sha256":"bb"}"#).unwrap();
+        assert_eq!(rel.host_x86_sha256, "");
+        let fake = Fake { files: HashMap::new(), asked: RefCell::default() };
+        let err = update_host_as(&fake, &rel, &exe, &|a: &Path, b: &Path| fs::rename(a, b), true).unwrap_err();
+        assert!(err.contains("alc-cam-host-x86.exe がありません"), "{err}");
+        assert!(fake.asked.borrow().is_empty());
+        assert_eq!(fs::read(&exe).unwrap(), b"v0.3.0");
+        let _ = fs::remove_dir_all(d);
     }
 }

@@ -1,7 +1,8 @@
 ﻿# alc-cam.msi の検査 (CI の windows job)。中身の表を読んだあと、この PC の今のユーザーに実際に入れて
 # 自己更新の書き換え → 修復しても戻らない → 新しい版の MSI で上がる → 古い MSI では下がらない → 外すと全部消える、を確かめる。
 #   pwsh scripts/check-msi.ps1 -Msi dist/alc-cam.msi -Exe dist/alc-cam-host.exe -Version 0.4.0
-param([Parameter(Mandatory)][string]$Msi, [Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Version)
+param([Parameter(Mandatory)][string]$Msi, [Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Version,
+    [ValidateSet('x64', 'x86')][string]$Arch = 'x64')
 
 $ErrorActionPreference = 'Stop'
 $Msi = (Resolve-Path $Msi).Path
@@ -101,7 +102,7 @@ Check ((& $sha $hostExe) -eq $updated) '同じ MSI の入れ直しで host が�
 $v = [version]$Version
 $up = "$($v.Major).$($v.Minor).$($v.Build + 1)"
 $upMsi = Join-Path ([IO.Path]::GetTempPath()) 'alc-cam-up.msi'
-& (Join-Path $PSScriptRoot 'build-msi.ps1') -Version $up -Exe $Exe -Out $upMsi
+& (Join-Path $PSScriptRoot 'build-msi.ps1') -Version $up -Exe $Exe -Out $upMsi -Arch $Arch
 Check ((Msiexec @('/i', "`"$upMsi`"") 'upgrade') -eq 0) "$up の MSI で上げる"
 Check ((& $sha $hostExe) -eq (& $sha $Exe)) '上げると host が MSI の物になる'
 Check (-not (Test-Path (Join-Path $extDir 'added.js')) -and -not (Test-Path "$hostExe.old") -and -not (Test-Path (Join-Path $dir 'extension.old-123'))) '上げると前の版の残り (.old・足されたファイル) が消える'

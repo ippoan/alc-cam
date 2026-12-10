@@ -75,7 +75,7 @@ WebRTC (P2P) で見る側へ届ける。alc-gw (Go の常駐アプリ) を置か
 
 拠点で Chrome を使う Windows のユーザーで行う。
 
-1. 最新 Release の `alc-cam.msi` をダブルクリックして入れる (Chrome は閉じておく)。host を `%LOCALAPPDATA%\alc-cam\alc-cam-host.exe` に置いて
+1. 最新 Release の `alc-cam.msi` (32 ビットの Windows (Windows 7 の PC 等) は `alc-cam-x86.msi`、0.5.5〜) をダブルクリックして入れる (Chrome は閉じておく)。host を `%LOCALAPPDATA%\alc-cam\alc-cam-host.exe` に置いて
    `HKCU` に native messaging として登録し、拡張を `%LOCALAPPDATA%\alc-cam\extension` に置く。最後の画面に次の 2・3 の手順と
    拡張のフォルダの実際のパス (欄から選んでコピーできる) が出て、「フォルダを開く」(既定 ON) のまま [完了] を押すとそのフォルダが開く
 2. 以前に別の場所 (zip を展開したフォルダ等) から拡張を読み込んでいた PC は、`chrome://extensions` で「alc-cam 拠点中継」を
@@ -128,6 +128,8 @@ runner のユーザーに入れ、自己更新の書き換えを真似て `msiex
 版を上げるとき: `host/Cargo.toml` と `extension/manifest.json` の `version` を揃えて上げ、merge 後に `v<版>` のタグを手で打つ
 (GITHUB_TOKEN で打ったタグは workflow を起動しない)。タグの CI (`windows` job) が `scripts/pack-release.ps1` で
 `alc-cam-host.exe`・`alc-cam-extension.zip`・`alc-cam.json` と初回用の `alc-cam.msi` を作り、Release に付ける。
+32 ビット・Windows 7 向けに `alc-cam-host-x86.exe` (tier 3 の `i686-win7-windows-msvc` を nightly の build-std で作る) と `alc-cam-x86.msi` も付ける (0.5.5〜)。
+32 ビットの host は自己更新で `alc-cam-host-x86.exe` を落とす (`alc-cam.json` の `host_x86_sha256`)。
 拡張と host は別々の時点で入れ替わることがあるので、メッセージは後方互換に保つ (知らない `type` は双方とも捨てる)。
 
 Chrome のポリシー (`ExtensionSettings` の force_installed + CRX) で配る方式は採らない: Windows の Chrome が Web Store 外の拡張を
