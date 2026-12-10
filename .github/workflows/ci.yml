@@ -89,14 +89,16 @@ jobs:
         shell: pwsh
         run: |
           rustup toolchain install nightly --profile minimal --component rust-src
+          # C のランタイム (VCRUNTIME140.dll・api-ms-win-crt-*) は exe に組み込む (Windows 7 の PC に VC++ の再頒布物が入っているとは限らない)
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
           cargo +nightly build --release -p alc-cam-host -Z build-std --target i686-win7-windows-msvc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x86\dumpbin.exe" | Select-Object -First 1
           $imports = & $dumpbin.FullName /imports target/i686-win7-windows-msvc/release/alc-cam-host.exe | Out-String
-          $deny = 'SetProcessDpiAwarenessContext', 'GetSystemTimePreciseAsFileTime', 'ProcessPrng', 'WaitOnAddress', 'WakeByAddressSingle', 'WakeByAddressAll', 'GetTempPath2W', 'api-ms-win-core-synch-l1-2-0'
+          $deny = 'SetProcessDpiAwarenessContext', 'GetSystemTimePreciseAsFileTime', 'ProcessPrng', 'WaitOnAddress', 'WakeByAddressSingle', 'WakeByAddressAll', 'GetTempPath2W', 'api-ms-win-core-synch-l1-2-0', 'VCRUNTIME140', 'api-ms-win-crt-'
           $hit = $deny | Where-Object { $imports -match [regex]::Escape($_) }
-          if ($hit) { Write-Host "::error::Windows 7 に無い関数を import しています: $($hit -join ', ')"; exit 1 }
+          if ($hit) { Write-Host "::error::Windows 7 に無い (入っているとは限らない) 関数・DLL を import しています: $($hit -join ', ')"; exit 1 }
           Write-Host ($imports -split "`n" | Select-String '\.dll' | Out-String)
       # MSI は WiX 5.0.2 に固定 (v6 以降は OSMF の EULA の受諾が要り、無いと WIX7015 で止まる)
       - name: WiX 5.0.2

@@ -23,8 +23,9 @@ if ($h -ne $Version) { throw "host/Cargo.toml の版 ($h) が $Version と違い
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $exe = Join-Path $Out 'alc-cam-host.exe'
 Copy-Item -Force -Path target/release/alc-cam-host.exe -Destination $exe
-$exe86 = Join-Path $Out 'alc-cam-host-x86.exe'
-Copy-Item -Force -Path $Exe86 -Destination $exe86
+# PowerShell の変数名は大文字・小文字を区別しない (引数の $Exe86 と同じ名前にすると上書きされる)
+$hostX86 = Join-Path $Out 'alc-cam-host-x86.exe'
+Copy-Item -Force -Path $Exe86 -Destination $hostX86
 $zip = Join-Path $Out 'alc-cam-extension.zip'
 Remove-Item -Force -Path $zip -ErrorAction SilentlyContinue
 # Compress-Archive は Windows で入れ子のパスを \ 区切りで書くことがあるので、名前を / 区切りにして自分で詰める
@@ -41,9 +42,9 @@ try {
 }
 
 $sha = { param($p) (Get-FileHash -Algorithm SHA256 -Path $p).Hash.ToLower() }
-$json = [ordered]@{ version = $Version; host_sha256 = (& $sha $exe); extension_sha256 = (& $sha $zip); host_x86_sha256 = (& $sha $exe86) } | ConvertTo-Json -Compress
+$json = [ordered]@{ version = $Version; host_sha256 = (& $sha $exe); extension_sha256 = (& $sha $zip); host_x86_sha256 = (& $sha $hostX86) } | ConvertTo-Json -Compress
 [IO.File]::WriteAllText((Join-Path $Out 'alc-cam.json'), $json, $utf8)
 & (Join-Path $PSScriptRoot 'build-msi.ps1') -Version $Version -Exe $exe -Out (Join-Path $Out 'alc-cam.msi')
-& (Join-Path $PSScriptRoot 'build-msi.ps1') -Version $Version -Exe $exe86 -Out (Join-Path $Out 'alc-cam-x86.msi') -Arch x86
+& (Join-Path $PSScriptRoot 'build-msi.ps1') -Version $Version -Exe $hostX86 -Out (Join-Path $Out 'alc-cam-x86.msi') -Arch x86
 
 Get-ChildItem $Out | Format-Table Name, Length
