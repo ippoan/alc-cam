@@ -14,6 +14,9 @@
 //! 見る側の「押して話す」は同じデータチャネルの `talk` で届き (`cam_audio::Floor` が 1 人に絞る)、
 //! その人の声を `talk::Talk` がカメラのスピーカー (`audio/transmit.cgi`) へ送る。
 //!
+//! リモートポインタ (0.5.1〜) は同じ PeerConnection のもう 1 本のデータチャネル `pointer` で届き、拠点 PC の画面に
+//! 見る人ごとの色の丸を出す (`pointer`。描くのは Windows だけ・PC の中で 1 つの host だけ)。
+//!
 //! 見る側は同じデータチャネルの `{"type":"hello"}` で `caps` (首振り・通話・自己更新) の送り直しを頼める (0.4.7〜)。
 //!
 //! 自己更新は拡張の update_check のほか、見る側からも同じデータチャネルの `update` で頼める (`remote`)。
@@ -33,6 +36,7 @@ mod hub;
 mod lock;
 mod native;
 mod peer;
+mod pointer;
 mod ptz;
 mod remote;
 mod stun;
@@ -64,6 +68,7 @@ const IDLE_WAIT: Duration = Duration::from_millis(500);
 
 fn main() {
     str0m::crypto::from_feature_flags().install_process_default();
+    pointer::init();
 
     let (tx, rx) = mpsc::channel::<Option<Result<In, String>>>();
     thread::spawn(move || {
@@ -115,6 +120,7 @@ fn main() {
     let mut downlink: Option<cam_audio::Downlink> = None;
     let mut floor = cam_audio::Floor::default();
     let mut talk: Option<Talk> = None;
+    let mut pointer = pointer::Pointer::default();
 
     loop {
         // 話す人の入れ替わり (この巡で起きたもの)。最後に全員へ知らせ、カメラのスピーカーを開け閉めする
@@ -321,7 +327,13 @@ fn main() {
                     Some((_, Ok(cmd))) => replies.extend(ptz_ctl.command(&viewer_id, cmd, now)),
                 }
             }
+            for text in v.take_pointer() {
+                pointer.on_message(&viewer_id, &text, now, &mut |message| out(Out::Log { message }));
+            }
         }
+        // ポインタ: 離れた人のものを消し、間引いた move を描き、3 秒 move が無い人を消す
+        pointer.retain(&hub.ids(), &mut |message| out(Out::Log { message }));
+        pointer.poll(now, &mut |message| out(Out::Log { message }));
         if let Some(p) = &ptz {
             while let Ok((job, result)) = p.rx.try_recv() {
                 replies.extend(ptz_ctl.done(&job, result));
