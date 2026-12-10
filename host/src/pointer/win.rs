@@ -133,7 +133,7 @@ fn run(rx: Receiver<Draw>) {
         };
         if !hwnd.is_null() {
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, color as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, color as _);
                 SetLayeredWindowAttributes(hwnd, 0, ALPHA, LWA_ALPHA);
             }
         }
