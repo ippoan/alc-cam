@@ -469,7 +469,7 @@ try {
   results.afterReload = { joins: deviceJoins() - joins, stillHasCamera: await (async () => {
     const p = await ctx.newPage();
     await p.goto(`chrome-extension://${EXT_ID}/panel.html`);
-    const st = await p.evaluate(async () => ({ camera: (await chrome.storage.local.get('camera')).camera?.id, config: document.getElementById('st-config').textContent }));
+    const st = await p.evaluate(async () => ({ camera: (await chrome.storage.local.get('cameras')).cameras?.[0]?.id, config: document.getElementById('st-config').textContent }));
     await p.close();
     return st;
   })() };
@@ -541,7 +541,7 @@ const checks = results.error ? {} : {
   noSecretOnDisk: (() => {
     const disk = JSON.stringify(results.stored.local);
     return !disk.includes(CAM_PASS) && !disk.includes('eyJ') && !('rtspUrl' in results.stored.local) && !('siteId' in results.stored.local) &&
-      results.stored.local.camera?.id === 'test-site' && results.stored.session.includes('rtspPassword');
+      results.stored.local.cameras?.[0]?.id === 'test-site' && results.stored.local.camera === null && results.stored.session.includes('rtspPasswords');
   })(),
   // 鍵の更新では繋ぎ直さない
   keepsConnectionOnRefresh: results.refresh.joins === 0 && results.refresh.left === 0,

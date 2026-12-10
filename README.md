@@ -24,7 +24,7 @@ WebRTC (P2P) で見る側へ届ける。alc-gw (Go の常駐アプリ) を置か
 - 拠点とカメラは手で入れない (v0.4.0〜)。点呼の PWA (`https://alc.ippoan.org`) が CoreS3 の署名で取った鍵
   (role `device-cam-host`、TTL 900 秒) を `chrome.runtime.sendMessage(拡張 ID, {type:'cam_host_token', token, exp})` で渡し
   (`externally_connectable`、送り主の origin も確かめる)、拡張がその鍵で auth-worker の
-  `GET /device-data-proxy/api/cam-clips/cameras/mine` を呼んで先頭のカメラの `id` (= 部屋の名前) と RTSP の接続先を受ける。
+  `GET /device-data-proxy/api/cam-clips/cameras/mine` を呼んで担当カメラ全部の `id` (= 部屋の名前) と RTSP の接続先を受ける。
   鍵はメモリだけ (cam-room に `?token=` で付けて入る。鍵の更新では今の接続を切らず、次に繋ぐときに使う)。
   カメラの写し (パスワード以外) は `storage.local`、パスワードは `storage.session` (メモリ) に置くので、鍵が切れても・
   service worker が止まっても配信は続く。Chrome の再起動と拡張の読み込み直し (自己更新) では `storage.session` が消えるので、
@@ -35,6 +35,11 @@ WebRTC (P2P) で見る側へ届ける。alc-gw (Go の常駐アプリ) を置か
 - 配信担当の順位 (v0.4.3〜): 同じカメラを複数の拠点 PC が担当するとき、`/cameras/mine` の `rank` (1 = 主。録画の画面の「配信担当 (順位)」) を
   cam-room に `?rank=N` で付けて入る。上位か同位の端末が配信中なら cam-room が受け入れてすぐ 4011 で閉じ、上位の端末が来れば今の接続を 4010 で切る。
   どちらも「待機中」になり、30〜60 秒 (乱数) おきに入り直す (上位が落ちていれば入れる = 引き継ぐ)。パネルと点呼の画面の状態に順位と待機が出る
+- **1 台の拠点 PC で複数のカメラを配れる (0.5.0〜)**。`/cameras/mine` に並んだカメラごとに、cam-room の接続 1 本と host 1 プロセス
+  (= RTSP 1 本) を持つ (host は 1 プロセス 1 カメラのまま)。担当カメラが増減しても、変わったカメラだけ繋ぎ直し、他のカメラの見る人は切らない。
+  NVR (IDIS 等) のように 1 つの host:port でチャンネルをパス (`/trackID=<n>`) で分けるカメラも、カメラごとに 1 行登録すれば同時に配れる
+  (host の排他の印はパスまで含める。`host/src/lock.rs`)。更新の確認と exe の入れ替えは 1 つの host がやり、他の host は次に起動し直したときに
+  新しい exe で動く。拡張の入れ替えで読み込み直すときは全部のカメラが一度切れる。上り帯域はカメラごとの人数 × ストリームの合計
 - シグナリングは `cf-alc-signaling` の `/cam-room` を使う。部屋の名前は `alc_api.cameras.id` (担当カメラの id)。見る側は既存の alc-app のまま
 - **1 台のカメラを最大 4 人が同時に見られる** (cam-room v2。DO が見る人ごとに `viewer_id` を付ける)。
   RTSP はカメラにつき 1 本 (見る人の数によらない)。映像は見る人ごとの PeerConnection へ複製する。host は直近の GOP

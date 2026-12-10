@@ -50,8 +50,10 @@ export function rtspUrl({ host, port, path, username }, password) {
 }
 
 /**
- * 担当カメラを引く。先頭の 1 台だけ使う (1 PC 1 カメラ。並びは順位の順)。rank を返さない ingest なら 0 (= 順位を付けずに入る)
- * @returns {Promise<{camera: null, reason: string} | {camera: {id, name, rank, rtsp: object}, password: string}>}
+ * 担当カメラを全部引く (1 PC で複数のカメラ。並びは ingest の順 = 順位の順)。rank を返さない ingest なら 0 (= 順位を付けずに入る)。
+ * RTSP の接続先が無いカメラは配らず、理由を skipped に入れる。
+ * @returns {Promise<{cameras: {id, name, rank, rtsp: object}[], passwords: Record<string, string>, skipped: string[], reason: string}>}
+ *   reason は配るカメラが 1 台も無いときの理由 (あれば '')
  * 通信の失敗・401/403 等は throw (呼び手は写しのまま配信を続ける)
  */
 export async function fetchMine(apiUrl, token) {
@@ -61,12 +63,34 @@ export async function fetchMine(apiUrl, token) {
     cache: 'no-store',
   });
   if (!res.ok) throw new Error(`担当カメラの取得: HTTP ${res.status}`);
-  const first = (await res.json())?.cameras?.[0];
-  if (!first?.id) return { camera: null, reason: 'この端末の担当カメラがありません (録画の画面で端末を紐づけてください)' };
-  const r = first.rtsp;
-  if (!r?.host) return { camera: null, reason: `${first.name ?? first.id}: RTSP の接続先が未設定です (録画の画面で入れてください)` };
-  const { password = '', ...rest } = r;
-  const rtsp = { host: String(rest.host), port: Number(rest.port) || 0, path: String(rest.path ?? ''), username: String(rest.username ?? '') };
-  const rank = Number.isInteger(first.rank) && first.rank >= 1 ? first.rank : 0;
-  return { camera: { id: String(first.id), name: String(first.name ?? first.id), rank, rtsp }, password: String(password ?? '') };
+  return parseMine(await res.json());
+}
+
+/** `/cameras/mine` の応答 → 配るカメラ・パスワード (カメラ id ごと)・配らないカメラの理由 */
+export function parseMine(body) {
+  const list = Array.isArray(body?.cameras) ? body.cameras : [];
+  const cameras = [];
+  const passwords = {};
+  const skipped = [];
+  const seen = new Set();
+  for (const c of list) {
+    if (!c?.id || seen.has(String(c.id))) continue;
+    const id = String(c.id);
+    const name = String(c.name ?? c.id);
+    const r = c.rtsp;
+    if (!r?.host) {
+      skipped.push(`${name}: RTSP の接続先が未設定です (録画の画面で入れてください)`);
+      continue;
+    }
+    seen.add(id);
+    const { password = '', ...rest } = r;
+    const rtsp = { host: String(rest.host), port: Number(rest.port) || 0, path: String(rest.path ?? ''), username: String(rest.username ?? '') };
+    const rank = Number.isInteger(c.rank) && c.rank >= 1 ? c.rank : 0;
+    cameras.push({ id, name, rank, rtsp });
+    passwords[id] = String(password ?? '');
+  }
+  const reason = cameras.length
+    ? ''
+    : skipped[0] ?? 'この端末の担当カメラがありません (録画の画面で端末を紐づけてください)';
+  return { cameras, passwords, skipped, reason };
 }

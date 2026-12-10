@@ -16,14 +16,11 @@
   <dl class="status">
     <dt>鍵</dt><dd id="st-token">なし</dd>
     <dt>担当カメラ</dt><dd id="st-config">-</dd>
-    <dt>順位</dt><dd id="st-rank">-</dd>
-    <dt>host</dt><dd id="st-host">停止</dd>
-    <dt>シグナリング</dt><dd id="st-signal">停止</dd>
-    <dt>見る人</dt><dd id="st-viewer">なし</dd>
-    <dt>カメラ</dt><dd id="st-camera">-</dd>
-    <dt>映像</dt><dd id="st-peer">-</dd>
     <dt>host 更新</dt><dd><span id="st-update">-</span> <button id="update-check" class="small" type="button">今すぐ確認</button></dd>
   </dl>
+
+  <!-- カメラごと (順位・host・シグナリング・見る人・カメラ・映像)。panel.js が担当カメラの数だけ描く -->
+  <div id="cams"></div>
 
   <script type="module" src="panel.js"></script>
 </body>

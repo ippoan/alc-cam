@@ -33,12 +33,13 @@ callback で `chrome.runtime.lastError` が立つ (呼び手は「拡張が見�
 | `tokenLive` | boolean | 期限内の鍵を持っている |
 | `tokenExp` | number | 鍵の期限 (ミリ秒、無ければ 0) |
 | `tokenSub` | string | 鍵の sub (`alarm:<fp>`。照合の確認用。署名は確かめていない) |
-| `assigned` | `{id, name}` \| null | 配る担当カメラ (cam-room の部屋 = id) |
+| `assigned` | `{id, name}` \| null | 配る担当カメラ (cam-room の部屋 = id)。複数なら先頭 (最上位) のカメラ |
 | `rank` | number | 担当カメラの配信の順位 (1 = 主。ingest の `/cameras/mine` の rank)。順位を知らなければ 0 (0.4.3〜) |
 | `standby` | boolean | 上位か同位の端末が配信中で待機している (cam-room が 4011 / 4010 で閉じた。30〜60 秒おきに入り直す) (0.4.3〜) |
 | `config` | `[文言, class]` | 担当カメラの表示 (取得の失敗・待ちの理由を含む) |
 | `host` / `signal` / `camera` | `[文言, class]` | host・シグナリング (cam-room)・カメラ (RTSP) の状態 |
 | `viewers` | `{ok, message}[]` | 見る人ごとの映像の状態 |
+| `cameras` | `{id, name, rank, standby, host, signal, camera, viewers}[]` | 担当カメラ全部 (並びは順位の順。0.5.0〜)。各行の欄は上の同名の欄と同じ形。上の `assigned`・`rank`・`standby`・`host`・`signal`・`camera`・`viewers` は先頭のカメラのもの (0.4.x と同じ形)。0.4.x の拡張は返さない |
 | `update` | `[文言, class]` | host 更新の表示 |
 | `updateState` | string | 最後の更新確認の結果 (`checking` / `latest` / `installed` / `deferred` / `unsupported` / `error`、未確認は `''`) |
 | `updateAt` | number | その時刻 (ミリ秒、未確認は 0) |

@@ -28,24 +28,61 @@ function rankLabel(st) {
   return st.standby ? [`${head}・待機中 (上位の端末が配信中)`, ''] : [head, 'ok'];
 }
 
+/** 見る人と映像の状態 → [見る人, 映像] */
+function viewerLabels(vs) {
+  const count = [vs.length ? `${vs.length} 人` : 'なし', vs.length ? 'ok' : ''];
+  if (!vs.length) return [count, ['-', '']];
+  const ok = vs.filter((v) => v.ok).length;
+  const other = vs.filter((v) => !v.ok).map((v) => v.message);
+  const text = [ok ? `接続 (P2P) ${ok} 人` : '', ...new Set(other)].filter(Boolean).join(' / ');
+  return [count, [text, ok === vs.length ? 'ok' : '']];
+}
+
+/** カメラ 1 台ぶんの行 (0.4.x の拡張が書いた状態には cameras が無いので、上位の欄から 1 台ぶん作る) */
+function cameraRows(st) {
+  if (Array.isArray(st.cameras)) return st.cameras;
+  return st.assigned ? [{ ...st.assigned, rank: st.rank, standby: st.standby, host: st.host, signal: st.signal, camera: st.camera, viewers: st.viewers }] : [];
+}
+
+function renderCameras(st) {
+  const box = $('cams');
+  box.replaceChildren();
+  for (const c of cameraRows(st)) {
+    const sec = document.createElement('section');
+    const h = document.createElement('h2');
+    h.textContent = c.name;
+    const dl = document.createElement('dl');
+    dl.className = 'status';
+    const [viewer, peer] = viewerLabels(c.viewers ?? []);
+    const rows = [
+      ['順位', rankLabel(c)],
+      ['host', c.host],
+      ['シグナリング', c.signal],
+      ['見る人', viewer],
+      ['カメラ', c.camera],
+      ['映像', peer],
+    ];
+    for (const [label, [text, cls]] of rows) {
+      const dt = document.createElement('dt');
+      dt.textContent = label;
+      const dd = document.createElement('dd');
+      dd.textContent = text;
+      dd.className = cls;
+      dl.append(dt, dd);
+    }
+    sec.append(h, dl);
+    box.append(sec);
+  }
+}
+
 let lastStatus = null;
 function renderStatus(st) {
   if (!st) return;
   lastStatus = st;
   setStatus('st-token', tokenLabel(st.tokenExp));
   if (st.config) setStatus('st-config', st.config);
-  setStatus('st-rank', rankLabel(st));
-  setStatus('st-host', st.host);
-  setStatus('st-signal', st.signal);
-  setStatus('st-camera', st.camera);
   if (st.update) setStatus('st-update', st.update);
-  const vs = st.viewers;
-  setStatus('st-viewer', [vs.length ? `${vs.length} 人` : 'なし', vs.length ? 'ok' : '']);
-  if (!vs.length) return setStatus('st-peer', ['-', '']);
-  const ok = vs.filter((v) => v.ok).length;
-  const other = vs.filter((v) => !v.ok).map((v) => v.message);
-  const text = [ok ? `接続 (P2P) ${ok} 人` : '', ...new Set(other)].filter(Boolean).join(' / ');
-  setStatus('st-peer', [text, ok === vs.length ? 'ok' : '']);
+  renderCameras(st);
 }
 
 function renderToggle(enabled) {
