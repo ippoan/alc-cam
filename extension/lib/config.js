@@ -110,6 +110,6 @@ export function parseMine(body) {
   }
   const reason = cameras.length
     ? ''
-    : skipped[0] ?? 'この端末の担当カメラがありません (録画の画面で端末を紐づけてください)';
+    : skipped[0] ?? 'この端末の担当カメラがありません (カメラを配るときは録画の画面で端末を紐づけてください。画面共有のマウス操作は使えます)';
   return { cameras, passwords, skipped, reason };
 }
