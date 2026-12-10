@@ -1,0 +1,11 @@
+# 見る側 → 拠点 PC の画面へのリモートポインタ。データチャネル `pointer` のメッセージの解析・座標の変換
+# (見る側の object-fit: contain の黒帯の補正、割合 → 画面座標)・move の間引き・見る人ごとの色と自動の非表示。
+# I/O を持たない (窓を出すのは host の `pointer.rs`、Windows だけ)。
+[package]
+name = "cam-pointer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde_json = "1"

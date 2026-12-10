@@ -105,7 +105,7 @@ fn sleep_unless_stopped(d: Duration, stop: &AtomicBool) {
 }
 
 /// 同じカメラの印が取れるまで待つ。止められたら None。印のファイル自体が扱えなければ印なしで進む
-fn wait_lock(rtsp_url: &str, stop: &AtomicBool, tx: &Sender<Cam>) -> Option<Option<lock::CameraLock>> {
+fn wait_lock(rtsp_url: &str, stop: &AtomicBool, tx: &Sender<Cam>) -> Option<Option<lock::Lock>> {
     let mut told = false;
     loop {
         match lock::try_acquire(rtsp_url) {

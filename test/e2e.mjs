@@ -312,6 +312,40 @@ try {
     b: await (sleep(500).then(() => capsSeen(b))),
   };
 
+  // リモートポインタ: viewer が pointer チャンネルで送ると host のログに出る (描くのは Windows だけ。ここは Linux なのでログだけ)
+  await waitFor(() => a.evaluate(() => window.camState.pointer === 'open'), 10_000, 'pointer チャンネルが開く');
+  // host の log は拡張の console.log に出る (`[host <カメラ名>] …`)。service worker の console は Playwright に届かないので、
+  // その場で console.log を包んで溜める (service worker を止めるまでの間だけ使う)
+  await sw.evaluate(() => {
+    globalThis.__logs = [];
+    const orig = console.log.bind(console);
+    console.log = (...args) => {
+      globalThis.__logs.push(args.map(String).join(' '));
+      orig(...args);
+    };
+  });
+  const swLogs = () => sw.evaluate(() => globalThis.__logs);
+  const hostLogsSince = async (n, needle) => (await swLogs()).slice(n).filter((l) => l.includes(needle));
+  const logsBeforePointer = 0;
+  await a.evaluate(() => window.pointerSend({ t: 'wheel', x: 0.5, y: 0.5 })); // 知らない t は捨てる
+  await a.evaluate(() => window.pointerSend({ t: 'move', x: 0.5, y: 0.25 }));
+  const pointerShown = await waitFor(async () => (await hostLogsSince(logsBeforePointer, 'ポインタを表示'))[0], 10_000, 'host のログにポインタの表示');
+  await a.evaluate(() => window.pointerSend({ t: 'click', x: 0.75, y: 0.5 }));
+  await waitFor(async () => (await hostLogsSince(logsBeforePointer, 'ポインタでクリック'))[0], 10_000, 'host のログにクリック');
+  await a.evaluate(() => window.pointerSend({ t: 'hide' }));
+  await waitFor(async () => (await hostLogsSince(logsBeforePointer, '見る側の hide'))[0], 10_000, 'host のログに hide');
+  // マウスを映像の真ん中へ (黒帯を除いた割合で 0.5 付近になる)。そのまま 3 秒動かさなければ host が消す
+  const box = await a.locator('#v').boundingBox();
+  await a.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await a.mouse.move(box.x + box.width / 2 + 1, box.y + box.height / 2);
+  const logsBeforeMouse = (await swLogs()).length;
+  await waitFor(async () => (await hostLogsSince(logsBeforeMouse, '3 秒 move なし'))[0], 10_000, '3 秒 move が無ければ消える');
+  results.pointer = {
+    shown: pointerShown,
+    logs: (await swLogs()).filter((l) => l.includes('ポインタ')),
+    sent: await a.evaluate(() => window.camState.pointerSent),
+  };
+
   // A が cam-room に居たまま PeerConnection だけ閉じる (peer_left は来ない): host が畳み、拡張の見る人の数からも外れる
   results.viewersBeforeClosePc = (await swStatus()).viewers.length;
   await a.evaluate(() => window.closePc());
@@ -592,6 +626,16 @@ const checks = results.error ? {} : {
   // 読み込み直しの後はパスワード待ち (写しのカメラ id は残る)、鍵が届けば繋ぎ直す
   waitsPasswordAfterReload: results.afterReload.joins === 0 && results.afterReload.stillHasCamera.camera === 'v1-site' &&
     results.afterReload.stillHasCamera.config.includes('パスワード待ち') && results.afterReloadToken === fakeToken(5),
+  // リモートポインタ: pointer チャンネルの move / click / hide が host のログに出る。知らない t は捨てる。
+  // マウスで映像の真ん中を指すと割合は 0.5 付近 (黒帯の補正)、3 秒 move が無ければ消える
+  pointer: (() => {
+    const p = results.pointer;
+    const shows = p.logs.filter((l) => l.includes('ポインタを表示'));
+    return p.shown.includes('色 1・x=0.500 y=0.250') && p.logs.some((l) => l.includes('ポインタでクリック (x=0.750 y=0.500)')) &&
+      p.logs.some((l) => l.includes('見る側の hide')) && !p.logs.some((l) => l.includes('wheel')) &&
+      /x=0\.(49\d|50\d) y=0\.(49\d|50\d)/.test(shows[1] ?? '') && p.logs.some((l) => l.includes('3 秒 move なし')) &&
+      p.sent.filter((t) => t === 'move').length >= 2;
+  })(),
   // データチャネルで caps が届き、押している間ステップが続き (左も上も)、要求は常に 1 本・Digest が通る
   ptzCaps: results.ptzCaps?.dirs?.length === 4 && results.ptzCaps.zoom === false,
   // カメラの音: 2 人とも PCMU で受けて鳴っている。音声の SETUP は RTSP 1 本につき 1 回

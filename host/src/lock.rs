@@ -1,4 +1,5 @@
-//! 同じカメラへの RTSP を、この PC (ユーザー) で 1 本に絞る印。
+//! 同じカメラへの RTSP を、この PC (ユーザー) で 1 本に絞る印。リモートポインタを出す host を 1 つに絞る印も同じ形
+//! ([`pointer_path`] を [`acquire`] で取る)。
 //!
 //! service worker が止まって起き直すと、前の host (stdin が閉じて TEARDOWN を書いている最中) が終わる前に
 //! 次の host が起動されることがある。次の host はこの印が取れるまで (= 前の host が終わるまで) カメラに繋がない。
@@ -13,7 +14,7 @@ use std::path::PathBuf;
 use crate::update::sha256_hex;
 
 /// 持っている間だけ効く。落とすと外れる
-pub struct CameraLock {
+pub struct Lock {
     _file: File,
 }
 
@@ -31,17 +32,28 @@ pub fn path_for(rtsp_url: &str) -> PathBuf {
 
 /// 取れれば `Ok(Some)`、他の host が持っていれば `Ok(None)`。印のファイル自体が扱えなければ Err
 /// (呼び手は配信を止めないよう、印なしで進む)
-pub fn try_acquire(rtsp_url: &str) -> Result<Option<CameraLock>, String> {
+pub fn try_acquire(rtsp_url: &str) -> Result<Option<Lock>, String> {
+    acquire(&path_for(rtsp_url), "RTSP")
+}
+
+/// リモートポインタを出す印のファイル (PC につき 1 つ。カメラごとに host が動くので、画面に出すのは 1 つの host だけ)。
+/// `pointer.rs` が出している間だけ持ち、全員のポインタが消えたら外す
+pub fn pointer_path() -> PathBuf {
+    std::env::temp_dir().join("alc-cam-host-pointer.lock")
+}
+
+/// `path` の排他ロック。取れれば `Ok(Some)`、他のプロセスが持っていれば `Ok(None)`。`what` は文言用
+pub fn acquire(path: &std::path::Path, what: &str) -> Result<Option<Lock>, String> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path_for(rtsp_url))
-        .map_err(|e| format!("RTSP の印のファイルが開けません ({})", e.kind()))?;
+        .open(path)
+        .map_err(|e| format!("{what} の印のファイルが開けません ({})", e.kind()))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(CameraLock { _file: file })),
+        Ok(()) => Ok(Some(Lock { _file: file })),
         Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(format!("RTSP の印が取れません ({})", e.kind())),
+        Err(TryLockError::Error(e)) => Err(format!("{what} の印が取れません ({})", e.kind())),
     }
 }
 
@@ -60,6 +72,20 @@ mod tests {
         assert!(try_acquire("rtsp://u:p@lock-test.invalid:8554/trackID=2").unwrap().is_some(), "パスが違えば取れる");
         drop(first);
         assert!(try_acquire(url).unwrap().is_some(), "外したら取れる");
+    }
+
+    #[test]
+    fn one_pointer_holder_per_pc() {
+        // 本物の印 (pointer_path) は動いている host とぶつかるので、同じ作りの別のファイルで確かめる
+        let path = std::env::temp_dir().join(format!("alc-cam-host-pointer-test-{}.lock", std::process::id()));
+        let first = acquire(&path, "ポインタ").unwrap().expect("1 つ目は取れる");
+        assert!(acquire(&path, "ポインタ").unwrap().is_none(), "持っている間は 2 つ目の host が取れない");
+        // カメラの印とは別
+        assert!(try_acquire("rtsp://pointer-test.invalid:8554/stream2").unwrap().is_some());
+        drop(first);
+        assert!(acquire(&path, "ポインタ").unwrap().is_some(), "外したら取れる");
+        assert_eq!(pointer_path().file_name().unwrap(), "alc-cam-host-pointer.lock");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

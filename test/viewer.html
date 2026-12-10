@@ -4,18 +4,89 @@
 <title>cam-room viewer (検証用)</title>
 <!-- 見る側 (role=admin)。alc-app の useWebRtc('admin') の cam-room 分岐と同じ振る舞い:
      offer を受けて answer を作り、ICE の収集が終わってから候補入りの answer を 1 通で返す (non-trickle)。 -->
-<video id="v" autoplay muted playsinline style="width:640px;background:#000"></video>
+<!-- object-fit: contain (既定) を明示: リモートポインタの割合は黒帯を除いた映像に対して計算する (pointerPos) -->
+<video id="v" autoplay muted playsinline style="width:640px;height:480px;object-fit:contain;background:#000;cursor:crosshair"></video>
 <audio id="a" autoplay></audio>
 <pre id="st"></pre>
 <script>
   const params = new URLSearchParams(location.search);
   const ws = new WebSocket(`ws://${location.host}/cam-room/${params.get('site') ?? 'test-site'}?role=admin`);
   const video = document.getElementById('v');
-  window.camState = { ws: 'connecting', pc: 'new', offers: 0, ptz: { caps: null, results: [] }, talk: { caps: null, states: [], results: [] }, audio: {}, update: { caps: null, states: [] }, capsSeen: [] };
+  window.camState = { ws: 'connecting', pc: 'new', pointer: 'none', pointerSent: [], offers: 0, ptz: { caps: null, results: [] }, talk: { caps: null, states: [], results: [] }, audio: {}, update: { caps: null, states: [] }, capsSeen: [] };
   // 首振り (データチャネル ptz)。e2e が ptzSend({action, dir, preset}) で押す
   let ptzChannel = null;
   window.ptzSend = (m) => ptzChannel?.readyState === 'open' && (ptzChannel.send(JSON.stringify({ type: 'ptz', ...m })), true);
   let pc = null;
+
+  // リモートポインタ (データチャネル pointer、host 0.5.1〜。見る側 → host だけ)。
+  // alc-app では画面共有の映像の <video> に付ける。ここではカメラの映像で代用する (割合の計算と送り方の実装例)。
+  //   {"t":"move","x":0..1,"y":0..1} / {"t":"click","x","y"} / {"t":"hide"}
+  // move は最大 30Hz に間引き (最後の位置は遅れて必ず送る)、黒帯の上・映像の外に出たら hide。host は 3 秒 move が無ければ消す
+  let pointerChannel = null;
+  const POINTER_GAP_MS = 33;
+  let lastMoveAt = -Infinity;
+  let pendingMove = null;
+  let moveTimer = null;
+  window.pointerSend = (m) => {
+    if (pointerChannel?.readyState !== 'open') return false;
+    pointerChannel.send(JSON.stringify(m));
+    camState.pointerSent.push(m.t);
+    return true;
+  };
+  // object-fit: contain の要素の中の位置 → 映像に対する割合。黒帯なら null (crates/cam-pointer の contain と同じ式)
+  const pointerPos = (ev) => {
+    const r = video.getBoundingClientRect();
+    const cw = video.videoWidth;
+    const ch = video.videoHeight;
+    if (!cw || !ch || !r.width || !r.height) return null;
+    const scale = Math.min(r.width / cw, r.height / ch);
+    const dw = cw * scale;
+    const dh = ch * scale;
+    const x = (ev.clientX - r.left - (r.width - dw) / 2) / dw;
+    const y = (ev.clientY - r.top - (r.height - dh) / 2) / dh;
+    if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+    // 小数 4 桁 (1920px の画面で 0.2px)。1 通を短くする
+    return { x: Math.round(x * 1e4) / 1e4, y: Math.round(y * 1e4) / 1e4 };
+  };
+  const sendMove = (p) => {
+    const wait = lastMoveAt + POINTER_GAP_MS - performance.now();
+    if (wait <= 0) {
+      lastMoveAt = performance.now();
+      window.pointerSend({ t: 'move', ...p });
+      return;
+    }
+    pendingMove = p;
+    moveTimer ??= setTimeout(() => {
+      moveTimer = null;
+      if (!pendingMove) return;
+      const q = pendingMove;
+      pendingMove = null;
+      lastMoveAt = performance.now();
+      window.pointerSend({ t: 'move', ...q });
+    }, wait);
+  };
+  let pointerShown = false;
+  const hidePointer = () => {
+    pendingMove = null;
+    if (!pointerShown) return;
+    pointerShown = false;
+    window.pointerSend({ t: 'hide' });
+  };
+  video.addEventListener('mousemove', (ev) => {
+    const p = pointerPos(ev);
+    if (!p) return hidePointer();
+    pointerShown = true;
+    sendMove(p);
+  });
+  video.addEventListener('mouseleave', hidePointer);
+  video.addEventListener('click', (ev) => {
+    const p = pointerPos(ev);
+    if (!p) return;
+    pendingMove = null;
+    pointerShown = true;
+    lastMoveAt = performance.now();
+    window.pointerSend({ t: 'click', ...p });
+  });
   // 通話 (alc-app の useCamTalk と同じ): 押している間 talk start を 500ms ごとに送り直し、マイクを音声の送り口に付ける
   let talkTimer = null;
   let mic = null;
@@ -76,6 +147,13 @@
     };
     pc.onconnectionstatechange = () => (camState.pc = pc.connectionState);
     pc.ondatachannel = (e) => {
+      if (e.channel.label === 'pointer') {
+        pointerChannel = e.channel;
+        camState.pointer = e.channel.readyState;
+        e.channel.onopen = () => (camState.pointer = 'open');
+        e.channel.onclose = () => (camState.pointer = 'closed');
+        return;
+      }
       if (e.channel.label !== 'ptz') return;
       ptzChannel = e.channel;
       e.channel.onmessage = (m) => {

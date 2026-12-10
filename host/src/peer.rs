@@ -6,6 +6,8 @@
 //! 音声は PCMU (8kHz) の sendrecv を 1 本: カメラのマイクを全員へ、話している人の声をカメラのスピーカーへ (`talk.rs`)。
 //! 映像と同じ stream id にするので、古い見る側 (`event.streams[0]` を video に付けるだけ) も映像はそのまま出る。
 //! 首振り・通話・自己更新の合図用にデータチャネル `ptz` を 1 本だけ offer に足す (中身は JSON 文字列。`ptz.rs` / `talk.rs` / `remote.rs`)。
+//! リモートポインタ用にデータチャネル `pointer` をもう 1 本足す (見る側 → host だけ。中身は `cam_pointer::parse`、0.5.1〜)。
+//! `pointer` を知らない見る側はラベルで捨てる (alc-app も viewer.html も `ptz` だけを拾う)。
 //! チャネルが開いたら `caps` を 3 通送る。見る側の `{"type":"hello"}` でも送り直す (取りこぼしの取り戻し、0.4.7〜)。
 //! 繋がった直後の GOP はチャネルが開いてから流す (`hub`、0.4.10〜)。繋がってからチャネルが開くまでの時間と、
 //! 切れたときの理由 (str0m のイベント・最後の受信からの経過) を拡張へ `log` で返す (Refs ippoan/alc-app#838)。
@@ -29,6 +31,9 @@ use crate::{ptz, stun, talk};
 
 /// 見る人の声の溜め置きの上限 (20ms × 50 = 1 秒)。main が毎巡引き取るので普通は溜まらない
 const MAX_MIC: usize = 50;
+
+/// `pointer` の溜め置きの上限 (move 30Hz の 2 秒ぶん)
+const MAX_POINTER: usize = 64;
 
 /// answer が来てから繋がるまでの猶予。offer を出してから answer が来るまでも同じだけ待つ
 /// (見る側が answer を返す前に居なくなり、cam-room の `peer_left` も来ないと、待ち続けて見る人の数に残るため)
@@ -74,6 +79,10 @@ pub struct Viewer {
     update_caps: String,
     /// 見る側から届いた `ptz` の文字列 (main が `take_ptz` で引き取る)
     inbox: Vec<String>,
+    /// データチャネル `pointer` (開いてから)
+    pointer: Option<ChannelId>,
+    /// 見る側から届いた `pointer` の文字列 (main が `take_pointer` で引き取る)
+    pointer_inbox: Vec<String>,
     buf: Vec<u8>,
 }
 
@@ -128,6 +137,8 @@ impl Viewer {
             ptz: None,
             update_caps,
             inbox: Vec::new(),
+            pointer: None,
+            pointer_inbox: Vec::new(),
             buf: vec![0u8; 2000],
         })
     }
@@ -156,6 +167,7 @@ impl Viewer {
         let mid = api.add_media(MediaKind::Video, Direction::SendOnly, Some("alc-cam".into()), Some("camera".into()), None);
         let audio_mid = api.add_media(MediaKind::Audio, Direction::SendRecv, Some("alc-cam".into()), Some("camera-audio".into()), None);
         api.add_channel("ptz".into());
+        api.add_channel("pointer".into());
         let (offer, pending) = api.apply().ok_or("offer を作れません")?;
         self.mid = Some(mid);
         self.audio_mid = Some(audio_mid);
@@ -271,6 +283,15 @@ impl Viewer {
                     self.inbox.push(String::from_utf8_lossy(&d.data).into_owned());
                 }
                 Output::Event(Event::ChannelClose(id)) if Some(id) == self.ptz => self.ptz = None,
+                Output::Event(Event::ChannelOpen(id, label)) if label == "pointer" => self.pointer = Some(id),
+                // move は最大 30Hz で来る。main が毎巡引き取るので普通は溜まらない (溜まったら古いものから捨てる)
+                Output::Event(Event::ChannelData(d)) if Some(d.id) == self.pointer && !d.binary => {
+                    if self.pointer_inbox.len() >= MAX_POINTER {
+                        self.pointer_inbox.remove(0);
+                    }
+                    self.pointer_inbox.push(String::from_utf8_lossy(&d.data).into_owned());
+                }
+                Output::Event(Event::ChannelClose(id)) if Some(id) == self.pointer => self.pointer = None,
                 Output::Event(_) => {}
             }
         };
@@ -332,6 +353,10 @@ impl Viewer {
 
     pub fn take_ptz(&mut self) -> Vec<String> {
         std::mem::take(&mut self.inbox)
+    }
+
+    pub fn take_pointer(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pointer_inbox)
     }
 
     /// `caps` 3 通 (首振り・通話・自己更新) を送る。チャネルが開いた時と `hello` を受けた時
@@ -507,6 +532,8 @@ mod tests {
         assert_eq!(c.len(), 1, "{sdp}");
         assert!(c[0].contains("typ host"), "{sdp}");
         assert!(sdp.contains("m=video") && sdp.contains("m=audio") && sdp.contains("m=application"), "{sdp}");
+        // データチャネル (ptz と pointer) は SCTP の m=application 1 本に載る (ラベルは開くときに DCEP で送る)
+        assert_eq!(sdp.matches("m=application").count(), 1, "{sdp}");
     }
 
     #[test]

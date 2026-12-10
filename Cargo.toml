@@ -6,9 +6,10 @@
 #   crates/cam-mp4   MP4 を再エンコードせずに切ってつなぐ (I/O を持たない)
 #   crates/cam-ptz   カメラの首振り (パン・チルト・プリセット) の間引きと CGI の組み立て (I/O を持たない)
 #   crates/cam-audio 音声の変換 (AAC ⇄ PCMU) と通話の順番 (I/O を持たない)
+#   crates/cam-pointer 見る側 → 拠点 PC の画面へのリモートポインタの解析・座標・間引き (I/O を持たない)
 #   ingest/          SD 録画の時間指定の切り出しを R2 に置く Worker `alc-cam-sd-ingest` (wasm32 専用なので別 workspace)
 [workspace]
-members = ["host", "crates/cam-rtsp", "crates/cam-sd", "crates/cam-mp4", "crates/cam-ptz", "crates/cam-audio"]
+members = ["host", "crates/cam-rtsp", "crates/cam-sd", "crates/cam-mp4", "crates/cam-ptz", "crates/cam-audio", "crates/cam-pointer"]
 exclude = ["ingest"]
 resolver = "2"
 

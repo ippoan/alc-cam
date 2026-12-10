@@ -39,10 +39,11 @@ dependencies = [
 
 [[package]]
 name = "alc-cam-host"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "cam-audio",
+ "cam-pointer",
  "cam-ptz",
  "cam-rtsp",
  "serde",
@@ -50,6 +51,7 @@ dependencies = [
  "sha2",
  "str0m",
  "ureq",
+ "windows-sys 0.59.0",
  "zip",
 ]
 
@@ -202,6 +204,13 @@ dependencies = [
 [[package]]
 name = "cam-mp4"
 version = "0.1.0"
+
+[[package]]
+name = "cam-pointer"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "cam-ptz"
@@ -1139,7 +1148,7 @@ dependencies = [
  "getrandom 0.2.17",
  "libc",
  "untrusted 0.9.0",
- "windows-sys",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1671,6 +1680,15 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+dependencies = [
+ "windows-targets",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets",
 ]

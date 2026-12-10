@@ -4,7 +4,7 @@
 # シグナリング (cf-alc-signaling の /cam-room) は拡張が持ち、ここへは stdin/stdout の JSON で中継される。
 [package]
 name = "alc-cam-host"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 publish = false
 
@@ -12,6 +12,7 @@ publish = false
 cam-rtsp = { path = "../crates/cam-rtsp" }
 cam-ptz = { path = "../crates/cam-ptz" }
 cam-audio = { path = "../crates/cam-audio" }
+cam-pointer = { path = "../crates/cam-pointer" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 暗号は pure Rust (Windows へのクロスビルドで OpenSSL / aws-lc を持ち込まない)
@@ -23,3 +24,13 @@ base64 = "0.22"
 # 拡張の zip の展開 (deflate は pure Rust の zlib-rs)
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+
+# リモートポインタの窓 (`pointer/win.rs`)。最前面・透明・クリック透過の小さい窓を Win32 で直接出す
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
