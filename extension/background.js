@@ -66,8 +66,8 @@ const UPDATE_TIMEOUT_MS = 10 * 60_000;
 const UPDATE_LEGACY_MS = 30_000;
 
 // サイドパネル (Chrome 114〜、アイコンで開くのは 116〜) が無い Chrome (Windows 7 の Chrome 109 等) は、同じ画面をポップアップで出す。
-// その Chrome で確かに動くのは画面共有のマウス操作 (cam_pointer) だけ: カメラ配信は cam-room の WebSocket の keepalive で
-// service worker を生かしている (WebSocket の通信で worker が止められなくなるのは Chrome 116〜) ので、116 未満では途切れうる
+// その Chrome では画面共有のマウス操作 (cam_pointer) だけを使う: カメラ配信は cam-room の WebSocket の keepalive で
+// service worker を生かしている (WebSocket の通信で worker が止められなくなるのは Chrome 116〜) ので、116 未満では配信しない
 if (chrome.sidePanel?.setPanelBehavior) {
   chrome.sidePanel
     .setPanelBehavior({ openPanelOnActionClick: true })
@@ -444,6 +444,13 @@ let chain = Promise.resolve();
 /** 全部のカメラの見る人の数 */
 const viewerCount = () => [...relays.values()].reduce((n, r) => n + r.viewers.size, 0);
 
+/** カメラ配信に要る Chrome の版 (WebSocket の通信で service worker が止められなくなるのは 116〜) */
+const CAMERA_MIN_CHROME = 116;
+const chromeMajor = Number(/Chrome\/(\d+)/.exec(globalThis.navigator?.userAgent ?? '')?.[1] ?? 0);
+/** この Chrome でカメラ配信をする (版が読めなければする) */
+const CAMERA_CHROME_OK = !chromeMajor || chromeMajor >= CAMERA_MIN_CHROME;
+const CAMERA_CHROME_NOTE = `カメラ配信は Chrome ${CAMERA_MIN_CHROME} 以降です (この Chrome ${chromeMajor} では画面共有のマウス操作だけ使えます)`;
+
 // 担当カメラの取得の失敗・配らないカメラ (写しのまま配信を続けるときの添え書き)
 let configNote = '';
 // 最後の担当カメラの取得が失敗した (カメラが 0 台のとき、取れなかったのか本当に無いのかを分ける)
@@ -456,6 +463,8 @@ let configFailed = false;
  */
 async function resolve() {
   const s = await loadSettings();
+  // Chrome 116 未満 (Windows 7 の Chrome 109 等) ではカメラ配信をしない (担当カメラがあっても繋がない)。警告にはしない
+  if (!CAMERA_CHROME_OK) return { enabled: s.enabled, cams: [], known: [], wait: CAMERA_CHROME_NOTE };
   const base = { signalingUrl: s.signalingUrl, stun: s.stun, standbyRetryMs: s.standbyRetryMs };
   const cameras = s.cameras?.length ? s.cameras : s.camera ? [s.camera] : [];
   if (cameras.length) {
@@ -486,6 +495,7 @@ const noCameraPc = (r) => !r.known.length && !configFailed;
 
 /** 配るカメラの名前 (状態の「担当カメラ」の欄) */
 function configLabel(r) {
+  if (!CAMERA_CHROME_OK) return [r.wait, ''];
   if (r.wait && !r.cams.length) return [configNote || r.wait, noCameraPc(r) ? '' : 'warn'];
   const names = r.cams.map((c) => c.name).join('・');
   const head = r.cams.length > 1 ? `${r.cams.length} 台: ${names}` : names;
@@ -528,7 +538,7 @@ async function sync() {
   for (const [id, relay] of ordered) relays.set(id, relay);
   publishRelays();
   if (!r.enabled) return report({ signal: ['停止 (パネルで開始)', ''] });
-  if (!r.cams.length) return report({ signal: noCameraPc(r) ? ['配るカメラなし', ''] : ['担当カメラ待ち', 'warn'] });
+  if (!r.cams.length) return report({ signal: noCameraPc(r) || !CAMERA_CHROME_OK ? ['配るカメラなし', ''] : ['担当カメラ待ち', 'warn'] });
 }
 
 const resync = () =>
