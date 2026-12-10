@@ -1,7 +1,10 @@
 ﻿# alc-cam.msi を作る (scripts/alc-cam.wxs + 拡張のフォルダから作る部品)。pack-release.ps1 と check-msi.ps1 から呼ぶ。
 # 要るもの: dotnet tool の wix 5.0.2 と、その WixToolset.UI.wixext / WixToolset.Util.wixext 5.0.2 (CI の windows job が入れる)。
 #   pwsh scripts/build-msi.ps1 -Version 0.4.0 -Exe dist/alc-cam-host.exe -Out dist/alc-cam.msi
-param([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Out)
+# -Arch x86 は 32 ビットの Windows (Windows 7 の PC 等) 向けの MSI (中身の exe も 32 ビット・Windows 7 向けのものを渡す)。
+# 入れる場所・部品・UpgradeCode は 64 ビット版と同じ (perUser で %LOCALAPPDATA% に入れるので OS の bit 数で分かれない)
+param([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Out,
+    [ValidateSet('x64', 'x86')][string]$Arch = 'x64')
 
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -50,7 +53,7 @@ $wxs = "<Wix xmlns=`"http://wixtoolset.org/schemas/v4/wxs`"><Fragment><Directory
 [IO.File]::WriteAllText($ext, $wxs, $utf8)
 
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent ([IO.Path]::GetFullPath($Out))) | Out-Null
-wix build -arch x64 -culture ja-JP -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext `
+wix build -arch $Arch -culture ja-JP -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext `
     -d "Version=$Version" -d "HostExe=$((Resolve-Path $Exe).Path)" -d "HostManifest=$json" `
     (Join-Path $PSScriptRoot 'alc-cam.wxs') $ext -o $Out
 if ($LASTEXITCODE) { throw "wix build が失敗しました ($LASTEXITCODE)" }

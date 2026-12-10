@@ -20,12 +20,11 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CombineRgn, CreateEllipticRgn, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW, MonitorFromPoint,
     SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, RGN_DIFF,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetWindowLongPtrW, PeekMessageW, RegisterClassW,
-    SetCursorPos, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HWND_TOPMOST,
+    SetCursorPos, SetLayeredWindowAttributes, SetProcessDPIAware, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HWND_TOPMOST,
     LWA_ALPHA, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -43,9 +42,27 @@ const RIPPLE_DURATION: Duration = Duration::from_millis(450);
 const TICK: Duration = Duration::from_millis(16);
 const IDLE_TICK: Duration = Duration::from_millis(250);
 
+/// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` (ハンドルの値 -4)
+const PER_MONITOR_AWARE_V2: isize = -4;
+
 pub fn set_dpi_awareness() {
-    // 失敗 (既に設定済み・古い Windows) しても動かせる (座標がずれうるだけ)
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // Per-Monitor v2 の `SetProcessDpiAwarenessContext` は Windows 10 (1703〜) にしか無い。直に import すると Windows 7 では
+    // exe が起動しない (関数が見つからない) ので名前で引き、無ければ `SetProcessDPIAware` (Vista〜、プライマリモニターの DPI)。
+    // 失敗 (既に設定済み) しても動かせる (座標がずれうるだけ)
+    let user32 = wide("user32.dll");
+    unsafe {
+        let module = GetModuleHandleW(user32.as_ptr());
+        let f = if module.is_null() { None } else { GetProcAddress(module, c"SetProcessDpiAwarenessContext".as_ptr().cast()) };
+        match f {
+            Some(f) => {
+                let f: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(f);
+                f(PER_MONITOR_AWARE_V2);
+            }
+            None => {
+                SetProcessDPIAware();
+            }
+        }
+    }
 }
 
 pub fn spawn() -> Option<Sender<Draw>> {
@@ -116,7 +133,7 @@ fn run(rx: Receiver<Draw>) {
         };
         if !hwnd.is_null() {
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, color as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, color as _);
                 SetLayeredWindowAttributes(hwnd, 0, ALPHA, LWA_ALPHA);
             }
         }
