@@ -316,14 +316,17 @@ try {
   await waitFor(() => a.evaluate(() => window.camState.pointer === 'open'), 10_000, 'pointer チャンネルが開く');
   // host の log は拡張の console.log に出る (`[host <カメラ名>] …`)。service worker の console は Playwright に届かないので、
   // その場で console.log を包んで溜める (service worker を止めるまでの間だけ使う)
-  await sw.evaluate(() => {
-    globalThis.__logs = [];
-    const orig = console.log.bind(console);
-    console.log = (...args) => {
-      globalThis.__logs.push(args.map(String).join(' '));
-      orig(...args);
-    };
-  });
+  const captureLogs = (worker) =>
+    worker.evaluate(() => {
+      if (globalThis.__logs) return;
+      globalThis.__logs = [];
+      const orig = console.log.bind(console);
+      console.log = (...args) => {
+        globalThis.__logs.push(args.map(String).join(' '));
+        orig(...args);
+      };
+    });
+  await captureLogs(sw);
   const swLogs = () => sw.evaluate(() => globalThis.__logs);
   const hostLogsSince = async (n, needle) => (await swLogs()).slice(n).filter((l) => l.includes(needle));
   const logsBeforePointer = 0;
@@ -340,6 +343,12 @@ try {
   await a.mouse.move(box.x + box.width / 2 + 1, box.y + box.height / 2);
   const logsBeforeMouse = (await swLogs()).length;
   await waitFor(async () => (await hostLogsSince(logsBeforeMouse, '3 秒 move なし'))[0], 10_000, '3 秒 move が無ければ消える');
+  // 画面共有の見る側から拡張経由 (alc の画面の cam_pointer): 配信中の host へ stdin の pointer で渡る。余分な欄は落とし、形の違うものは断る
+  results.extPointer = {
+    reply: await pwaSend({ type: 'cam_pointer', viewer_id: 'admin-1', pointer: { t: 'move', x: 0.25, y: 0.75, extra: 1 } }),
+    bad: await pwaSend({ type: 'cam_pointer', pointer: { t: 'move', x: '0.5', y: 0.5 } }),
+    log: await waitFor(async () => (await hostLogsSince(0, 'ext:admin-1: ポインタを表示'))[0], 10_000, '拡張経由のポインタが host のログに出る'),
+  };
   results.pointer = {
     shown: pointerShown,
     logs: (await swLogs()).filter((l) => l.includes('ポインタ')),
@@ -534,6 +543,22 @@ try {
   await upd3.close();
   await waitFor(() => !hostRunning(), 10_000, '確認のためだけの host が終わる');
   results.afterUpdateWhileStopped = { hostRunning: hostRunning(), newSessions: camera.stats.sessions - sessionsWhileStopped };
+
+  // 停止中 (カメラの host が無い) の cam_pointer は、ポインタのためだけに host を起こし (RTSP は張らない)、10 秒来なければ切る
+  const swNow = ctx.serviceWorkers()[0];
+  await captureLogs(swNow);
+  const pwa2 = await ctx.newPage();
+  await pwa2.goto('https://alc.ippoan.org/tenko');
+  const sessionsBeforePointerHost = camera.stats.sessions;
+  const pointerReply = await pwa2.evaluate(([id, m]) => chrome.runtime.sendMessage(id, m), [
+    EXT_ID,
+    { type: 'cam_pointer', viewer_id: 'admin-2', pointer: { t: 'move', x: 0.5, y: 0.5 } },
+  ]);
+  const pointerHostLog = await waitFor(async () => (await swNow.evaluate(() => globalThis.__logs)).find((l) => l.startsWith('[host pointer]') && l.includes('ポインタを表示')), 10_000, 'ポインタだけの host のログ');
+  const pointerHostRan = hostRunning();
+  await pwa2.close();
+  await waitFor(() => !hostRunning(), 20_000, 'ポインタだけの host が切れる');
+  results.pointerOnlyHost = { reply: pointerReply, log: pointerHostLog, ran: pointerHostRan, newSessions: camera.stats.sessions - sessionsBeforePointerHost };
   results.signaling = signaling.log;
 } catch (e) {
   results.error = String(e);
@@ -636,6 +661,11 @@ const checks = results.error ? {} : {
       /x=0\.(49\d|50\d) y=0\.(49\d|50\d)/.test(shows[1] ?? '') && p.logs.some((l) => l.includes('3 秒 move なし')) &&
       p.sent.filter((t) => t === 'move').length >= 2;
   })(),
+  // 拡張経由のポインタ: 配信中の host に渡り (色は別の枠)、形の違うものは断る
+  extPointer: results.extPointer.reply?.ok === true && results.extPointer.reply.via === 'camera' && results.extPointer.bad?.ok === false &&
+    results.extPointer.log.includes('ext:admin-1: ポインタを表示 (色 2・x=0.250 y=0.750)'),
+  // カメラの host が無いときはポインタのためだけに host を起こし、RTSP は張らず、来なくなったら切る
+  pointerOnlyHost: results.pointerOnlyHost?.reply?.via === 'pointer-host' && results.pointerOnlyHost.ran && results.pointerOnlyHost.newSessions === 0,
   // データチャネルで caps が届き、押している間ステップが続き (左も上も)、要求は常に 1 本・Digest が通る
   ptzCaps: results.ptzCaps?.dirs?.length === 4 && results.ptzCaps.zoom === false,
   // カメラの音: 2 人とも PCMU で受けて鳴っている。音声の SETUP は RTSP 1 本につき 1 回

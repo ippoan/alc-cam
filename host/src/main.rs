@@ -5,6 +5,7 @@
 //!
 //!   拡張 ──stdin──▶ config / start / stop / sdp_answer / ice_candidate   (config 以外は viewer_id 付き)
 //!                   update_check   (自己更新。見る人が居ない時は拡張がこれだけのために起動する)
+//!                   pointer        (画面共有の見る側のポインタ。カメラの host が居なければ拡張がこれだけのために起動する)
 //!   拡張 ◀─stdout── ready / sdp_offer / camera / peer / log / update / restart
 //!
 //! 首振りは映像と同じ PeerConnection のデータチャネル `ptz` で見る側から直接届き、カメラの管理画面 (HTTP) へ送る
@@ -16,6 +17,8 @@
 //!
 //! リモートポインタ (0.5.1〜) は同じ PeerConnection のもう 1 本のデータチャネル `pointer` で届き、拠点 PC の画面に
 //! 見る人ごとの色の丸を出す (`pointer`。描くのは Windows だけ・PC の中で 1 つの host だけ)。
+//! 0.5.2 から、拠点 PC の画面共有を見ている管理者のポインタも拡張から stdin の `pointer` で届く (カメラの見る人でなくてよい。
+//! カメラが無い PC では拡張がポインタのためだけに host を起動する)。
 //!
 //! 見る側は同じデータチャネルの `{"type":"hello"}` で `caps` (首振り・通話・自己更新) の送り直しを頼める (0.4.7〜)。
 //!
@@ -129,6 +132,8 @@ fn main() {
         let wait = match (hub.is_empty(), camera.is_some()) {
             (false, _) => Duration::ZERO,
             (true, true) => IDLE_WAIT_RTSP,
+            // ポインタが出ている間は、間引いた move と 3 秒の非表示を遅らせない
+            (true, false) if pointer.is_active() => cam_pointer::MAX_RATE,
             (true, false) => IDLE_WAIT,
         };
         let msg = match rx.recv_timeout(wait) {
@@ -201,6 +206,12 @@ fn main() {
                 if let Some(force) = plan.request(false) {
                     start_update(upd_tx.clone(), watching.clone(), force);
                 }
+            }
+            // 画面共有の見る側から拡張経由で来たポインタ (config は要らない)
+            Some(Ok(In::Pointer { viewer_id, pointer: p })) => {
+                pointer.on_message(&pointer::ext_id(&viewer_id), &p.to_string(), Instant::now(), &mut |message| {
+                    out(Out::Log { message })
+                });
             }
         }
 

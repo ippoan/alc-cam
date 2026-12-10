@@ -27,6 +27,25 @@ export function parseTokenMessage(msg, sender) {
   return { token, exp: exp < 1e12 ? exp * 1000 : exp };
 }
 
+/**
+ * リモートポインタ ({type:'cam_pointer', viewer_id, pointer:{t, x, y}}) を検める。正しければ {viewerId, pointer}、違えば null。
+ * 中身の解釈 (知らない t・範囲外) は host (crates/cam-pointer) がする。ここは形と大きさだけ見て、余分な欄は落とす
+ */
+export function parsePointerMessage(msg, sender) {
+  if (!fromPwa(sender) || msg?.type !== 'cam_pointer') return null;
+  const p = msg.pointer;
+  if (typeof p?.t !== 'string' || !/^[a-z]{1,16}$/.test(p.t)) return null;
+  const viewerId = typeof msg.viewer_id === 'string' && /^[\w:.-]{0,64}$/.test(msg.viewer_id) ? msg.viewer_id : '';
+  const pointer = { t: p.t };
+  for (const k of ['x', 'y']) {
+    if (k in p) {
+      if (typeof p[k] !== 'number' || !Number.isFinite(p[k])) return null;
+      pointer[k] = p[k];
+    }
+  }
+  return { viewerId, pointer };
+}
+
 /** 鍵の sub (`alarm:<fp>`。点呼の画面で照合を確かめる表示用で、署名は確かめない)。読めなければ '' */
 export function tokenSub(token) {
   try {

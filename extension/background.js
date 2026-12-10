@@ -35,6 +35,10 @@
 // 停止/開始・更新確認・担当カメラの取り直しをする (拠点 PC は点呼を PWA で開いていてパネルが見えないため)。
 // 中身はパネルと同じ (状態 = status、停止/開始 = storage.local の enabled、更新確認 = checkHostUpdate)。docs/extension-messages.md
 //
+// リモートポインタ (0.5.2〜): 拠点 PC の画面共有を見ている管理者のポインタを、同じ PC の alc の画面が {type:'cam_pointer'} で
+// 渡してくる。配信中の host があればそこへ stdin の pointer で、無ければ (カメラの無い PC・停止中) ポインタのためだけに host を
+// 起動して渡し、最後の 1 通から POINTER_IDLE_MS で切る。画面に丸を描くのは host (Windows)。docs/extension-messages.md
+//
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
 // 配信中なら動いている host へ、そうでなければ (停止・待機・担当カメラ待ち) 確認のためだけに起動し、答えが来たら切る。
 // host は自分の exe と、この拡張のフォルダ (%LOCALAPPDATA%\alc-cam\extension、見る人が居ない時だけ) を Release の版に入れ替える。
@@ -43,7 +47,7 @@
 
 import { HOST_NAME, Host } from './lib/host.js';
 import { CamRoom } from './lib/signaling.js';
-import { CONTROL_ACTIONS, fetchMine, fromPwa, parseTokenMessage, redactRtsp, rtspUrl, tokenSub } from './lib/config.js';
+import { CONTROL_ACTIONS, fetchMine, fromPwa, parsePointerMessage, parseTokenMessage, redactRtsp, rtspUrl, tokenSub } from './lib/config.js';
 import { LEGACY_KEYS, LEGACY_PASSWORD_KEY, PASSWORDS_KEY, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
 
 const ALARM = 'alc-cam-watchdog';
@@ -563,6 +567,50 @@ async function control(action) {
   }
 }
 
+// ---- リモートポインタ -------------------------------------------------------
+
+/** ポインタのためだけに起動した host を、最後の 1 通からこれだけ待って切る (host は 3 秒で丸を消している) */
+const POINTER_IDLE_MS = 10_000;
+/** ポインタのためだけに起動した host の port (カメラの host が無いときだけ) */
+let pointerPort = null;
+let pointerIdle = null;
+
+function closePointerHost() {
+  clearTimeout(pointerIdle);
+  pointerIdle = null;
+  pointerPort?.disconnect();
+  pointerPort = null;
+}
+
+/** @returns {'camera' | 'pointer-host'} どの host へ渡したか */
+function sendPointer(viewerId, pointer) {
+  const msg = { type: 'pointer', viewer_id: viewerId, pointer };
+  // 配信中の host が居ればそこへ (PC の中で丸を描くのは 1 つの host だけ。host 同士の印で決まる)
+  const ready = [...relays.values()].find((r) => r.hostReady);
+  if (ready) {
+    closePointerHost();
+    ready.host.send(msg);
+    return 'camera';
+  }
+  if (!pointerPort) {
+    const port = chrome.runtime.connectNative(HOST_NAME);
+    port.onMessage.addListener((m) => {
+      if (m.type === 'log') console.log('[host pointer]', m.message);
+    });
+    port.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError;
+      if (pointerPort !== port) return;
+      clearTimeout(pointerIdle);
+      pointerPort = null;
+    });
+    pointerPort = port;
+  }
+  pointerPort.postMessage(msg);
+  clearTimeout(pointerIdle);
+  pointerIdle = setTimeout(closePointerHost, POINTER_IDLE_MS);
+  return 'pointer-host';
+}
+
 async function onExternal(msg, sender) {
   // 鍵 (parseTokenMessage が origin も確かめる)
   const t = parseTokenMessage(msg, sender);
@@ -572,6 +620,10 @@ async function onExternal(msg, sender) {
     return { ok: true };
   }
   if (!fromPwa(sender)) return { ok: false, error: 'origin' };
+  if (msg?.type === 'cam_pointer') {
+    const p = parsePointerMessage(msg, sender);
+    return p ? { ok: true, via: sendPointer(p.viewerId, p.pointer) } : { ok: false, error: 'pointer' };
+  }
   if (msg?.type === 'cam_status') return { ok: true, status: await snapshot() };
   if (msg?.type === 'cam_control' && CONTROL_ACTIONS.includes(msg.action)) {
     const r = await control(msg.action);

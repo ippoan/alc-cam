@@ -25,6 +25,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `stop` | `viewer_id` | `peer_left {role: admin, viewer_id}` の時。cam-room の WebSocket が切れた時は居た全員ぶん。その人の PeerConnection だけ畳む (最後の 1 人でも RTSP は張ったまま) |
 | `sdp_answer` | `viewer_id`, `sdp` | cam-room から answer が来た時 |
 | `ice_candidate` | `viewer_id`, `candidate` (RTCIceCandidateInit) | 見る側が trickle で送ってきた時 (任意。読めなければ捨てる) |
+| `pointer` | `viewer_id`, `pointer` (`{t, x, y}`) | 拠点 PC の画面共有の見る側のリモートポインタ (0.5.2〜)。拡張の `cam_pointer` から。下の「リモートポインタ」。カメラの host が無ければ拡張がこれだけのために起動する (`config` は送らない) |
 | `update_check` | — | 6 時間ごととパネルの「今すぐ確認」。配信中は動いている host へ。host が動いていなければ (停止・待機・担当カメラ待ち) 拡張はこれだけのために起動し (`config` は送らない = RTSP は張らない)、`update` の答えが来たら切る |
 
 知らない `viewer_id` の `sdp_answer` / `ice_candidate` は無視して `log` を返す。上限を超える `start` は断って `peer` (`closed: true`) を返す (0.4.6 までは `log`)。
@@ -242,6 +243,13 @@ e2e の偽カメラ (`test/fake-rtsp.mjs` / `test/fake-cgi.mjs`) は AAC 32kHz �
 - 入れ替え済みの exe と同じもの (SHA256 が同じ) は落とし直さない (待ちの間の確認し直しで 5MB を繰り返し落とさない)
 
 ## 見る側 → 拠点 PC の画面: リモートポインタ (データチャネル `pointer`、0.5.1〜)
+
+**届き方は 2 つ**。どちらも同じ形・同じ描き方:
+
+1. **画面共有から (0.5.2〜、alc-app の画面共有はこちら)**: 管理者の画面共有の見る側 → 画面共有のデータチャネル → 拠点 PC の
+   画面共有のアプリ → 同じ PC の alc の画面 → 拡張 (`cam_pointer`、`docs/extension-messages.md`) → host の stdin の `pointer`。
+   カメラに繋がなくてよい。id は `ext:<viewer_id>` で、カメラの見る人とは別に色を割り当てる (見る人の一覧では消さず、3 秒で消える)
+2. **カメラの映像の見る側から (0.5.1〜)**: 下のデータチャネル `pointer`
 
 管理者が拠点 PC の画面共有 (alc-app の画面共有。映像は別の PeerConnection) を見ながら、その画面の上に**見る人ごとの色の丸**を
 出して「ここを押して」と指せる。運ぶのはカメラの映像と同じ PeerConnection のもう 1 本のデータチャネル `pointer`
