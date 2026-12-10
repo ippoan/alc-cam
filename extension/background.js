@@ -65,9 +65,16 @@ const UPDATE_PERIOD_MIN = 6 * 60;
 const UPDATE_TIMEOUT_MS = 10 * 60_000;
 const UPDATE_LEGACY_MS = 30_000;
 
-chrome.sidePanel
-  .setPanelBehavior({ openPanelOnActionClick: true })
-  .catch((e) => console.error('sidePanel.setPanelBehavior', e));
+// サイドパネル (Chrome 114〜、アイコンで開くのは 116〜) が無い Chrome (Windows 7 の Chrome 109 等) は、同じ画面をポップアップで出す。
+// その Chrome で確かに動くのは画面共有のマウス操作 (cam_pointer) だけ: カメラ配信は cam-room の WebSocket の keepalive で
+// service worker を生かしている (WebSocket の通信で worker が止められなくなるのは Chrome 116〜) ので、116 未満では途切れうる
+if (chrome.sidePanel?.setPanelBehavior) {
+  chrome.sidePanel
+    .setPanelBehavior({ openPanelOnActionClick: true })
+    .catch((e) => console.error('sidePanel.setPanelBehavior', e));
+} else {
+  chrome.action.setPopup({ popup: 'panel.html' }).catch((e) => console.error('action.setPopup', e));
+}
 
 export function roomUrl(s, token) {
   const url = new URL(`${s.signalingUrl}/cam-room/${encodeURIComponent(s.siteId)}`);
