@@ -312,8 +312,8 @@ try {
     b: await (sleep(500).then(() => capsSeen(b))),
   };
 
-  // リモートポインタ: viewer が pointer チャンネルで送ると host のログに出る (描くのは Windows だけ。ここは Linux なのでログだけ)
-  await waitFor(() => a.evaluate(() => window.camState.pointer === 'open'), 10_000, 'pointer チャンネルが開く');
+  // 画面共有のポインタ (alc の画面の cam_pointer): 配信中の host へ stdin の pointer で渡り、本物のカーソルを動かす・押す
+  // (動かすのは Windows だけ。ここは Linux なので host のログで見る)。
   // host の log は拡張の console.log に出る (`[host <カメラ名>] …`)。service worker の console は Playwright に届かないので、
   // その場で console.log を包んで溜める (service worker を止めるまでの間だけ使う)
   const captureLogs = (worker) =>
@@ -328,32 +328,17 @@ try {
     });
   await captureLogs(sw);
   const swLogs = () => sw.evaluate(() => globalThis.__logs);
-  const hostLogsSince = async (n, needle) => (await swLogs()).slice(n).filter((l) => l.includes(needle));
-  const logsBeforePointer = 0;
-  await a.evaluate(() => window.pointerSend({ t: 'wheel', x: 0.5, y: 0.5 })); // 知らない t は捨てる
-  await a.evaluate(() => window.pointerSend({ t: 'move', x: 0.5, y: 0.25 }));
-  const pointerShown = await waitFor(async () => (await hostLogsSince(logsBeforePointer, 'ポインタを表示'))[0], 10_000, 'host のログにポインタの表示');
-  await a.evaluate(() => window.pointerSend({ t: 'click', x: 0.75, y: 0.5 }));
-  await waitFor(async () => (await hostLogsSince(logsBeforePointer, 'ポインタでクリック'))[0], 10_000, 'host のログにクリック');
-  await a.evaluate(() => window.pointerSend({ t: 'hide' }));
-  await waitFor(async () => (await hostLogsSince(logsBeforePointer, '見る側の hide'))[0], 10_000, 'host のログに hide');
-  // マウスを映像の真ん中へ (黒帯を除いた割合で 0.5 付近になる)。そのまま 3 秒動かさなければ host が消す
-  const box = await a.locator('#v').boundingBox();
-  await a.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-  await a.mouse.move(box.x + box.width / 2 + 1, box.y + box.height / 2);
-  const logsBeforeMouse = (await swLogs()).length;
-  await waitFor(async () => (await hostLogsSince(logsBeforeMouse, '3 秒 move なし'))[0], 10_000, '3 秒 move が無ければ消える');
-  // 画面共有の見る側から拡張経由 (alc の画面の cam_pointer): 配信中の host へ stdin の pointer で渡る。余分な欄は落とし、形の違うものは断る
+  const hostLog = async (needle) => (await swLogs()).find((l) => l.includes(needle));
+  // 余分な欄は落とし、形の違うもの・知らない t は渡らない (t の解釈は host)
   results.extPointer = {
     reply: await pwaSend({ type: 'cam_pointer', viewer_id: 'admin-1', pointer: { t: 'move', x: 0.25, y: 0.75, extra: 1 } }),
     bad: await pwaSend({ type: 'cam_pointer', pointer: { t: 'move', x: '0.5', y: 0.5 } }),
-    log: await waitFor(async () => (await hostLogsSince(0, 'ext:admin-1: ポインタを表示'))[0], 10_000, '拡張経由のポインタが host のログに出る'),
+    wheel: await pwaSend({ type: 'cam_pointer', viewer_id: 'admin-1', pointer: { t: 'wheel', x: 0.5, y: 0.5 } }),
+    log: await waitFor(() => hostLog('admin-1: カーソルを動かします'), 10_000, 'カーソルを動かすログ'),
   };
-  results.pointer = {
-    shown: pointerShown,
-    logs: (await swLogs()).filter((l) => l.includes('ポインタ')),
-    sent: await a.evaluate(() => window.camState.pointerSent),
-  };
+  await pwaSend({ type: 'cam_pointer', viewer_id: 'admin-1', pointer: { t: 'click', x: 0.5, y: 0.5 } });
+  results.extPointer.click = await waitFor(() => hostLog('admin-1: 左クリック'), 10_000, '左クリックのログ');
+  results.extPointer.logs = (await swLogs()).filter((l) => l.includes('admin-1'));
 
   // A が cam-room に居たまま PeerConnection だけ閉じる (peer_left は来ない): host が畳み、拡張の見る人の数からも外れる
   results.viewersBeforeClosePc = (await swStatus()).viewers.length;
@@ -554,7 +539,7 @@ try {
     EXT_ID,
     { type: 'cam_pointer', viewer_id: 'admin-2', pointer: { t: 'move', x: 0.5, y: 0.5 } },
   ]);
-  const pointerHostLog = await waitFor(async () => (await swNow.evaluate(() => globalThis.__logs)).find((l) => l.startsWith('[host pointer]') && l.includes('ポインタを表示')), 10_000, 'ポインタだけの host のログ');
+  const pointerHostLog = await waitFor(async () => (await swNow.evaluate(() => globalThis.__logs)).find((l) => l.startsWith('[host pointer]') && l.includes('カーソルを動かします')), 10_000, 'ポインタだけの host のログ');
   const pointerHostRan = hostRunning();
   await pwa2.close();
   await waitFor(() => !hostRunning(), 20_000, 'ポインタだけの host が切れる');
@@ -651,19 +636,10 @@ const checks = results.error ? {} : {
   // 読み込み直しの後はパスワード待ち (写しのカメラ id は残る)、鍵が届けば繋ぎ直す
   waitsPasswordAfterReload: results.afterReload.joins === 0 && results.afterReload.stillHasCamera.camera === 'v1-site' &&
     results.afterReload.stillHasCamera.config.includes('パスワード待ち') && results.afterReloadToken === fakeToken(5),
-  // リモートポインタ: pointer チャンネルの move / click / hide が host のログに出る。知らない t は捨てる。
-  // マウスで映像の真ん中を指すと割合は 0.5 付近 (黒帯の補正)、3 秒 move が無ければ消える
-  pointer: (() => {
-    const p = results.pointer;
-    const shows = p.logs.filter((l) => l.includes('ポインタを表示'));
-    return p.shown.includes('色 1・x=0.500 y=0.250') && p.logs.some((l) => l.includes('ポインタでクリック (x=0.750 y=0.500)')) &&
-      p.logs.some((l) => l.includes('見る側の hide')) && !p.logs.some((l) => l.includes('wheel')) &&
-      /x=0\.(49\d|50\d) y=0\.(49\d|50\d)/.test(shows[1] ?? '') && p.logs.some((l) => l.includes('3 秒 move なし')) &&
-      p.sent.filter((t) => t === 'move').length >= 2;
-  })(),
-  // 拡張経由のポインタ: 配信中の host に渡り (色は別の枠)、形の違うものは断る
+  // 画面共有のポインタ: 配信中の host に渡ってカーソルを動かし・押す。形の違うものは断り、知らない t は host が捨てる
   extPointer: results.extPointer.reply?.ok === true && results.extPointer.reply.via === 'camera' && results.extPointer.bad?.ok === false &&
-    results.extPointer.log.includes('ext:admin-1: ポインタを表示 (色 2・x=0.250 y=0.750)'),
+    results.extPointer.log.includes('admin-1: カーソルを動かします (x=0.250 y=0.750)') &&
+    results.extPointer.click.includes('admin-1: 左クリック (x=0.500 y=0.500)') && !results.extPointer.logs.some((l) => l.includes('wheel')),
   // カメラの host が無いときはポインタのためだけに host を起こし、RTSP は張らず、来なくなったら切る
   pointerOnlyHost: results.pointerOnlyHost?.reply?.via === 'pointer-host' && results.pointerOnlyHost.ran && results.pointerOnlyHost.newSessions === 0,
   // データチャネルで caps が届き、押している間ステップが続き (左も上も)、要求は常に 1 本・Digest が通る

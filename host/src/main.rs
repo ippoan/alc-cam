@@ -15,10 +15,9 @@
 //! 見る側の「押して話す」は同じデータチャネルの `talk` で届き (`cam_audio::Floor` が 1 人に絞る)、
 //! その人の声を `talk::Talk` がカメラのスピーカー (`audio/transmit.cgi`) へ送る。
 //!
-//! リモートポインタ (0.5.1〜) は同じ PeerConnection のもう 1 本のデータチャネル `pointer` で届き、拠点 PC の画面に
-//! 見る人ごとの色の丸を出す (`pointer`。描くのは Windows だけ・PC の中で 1 つの host だけ)。
-//! 0.5.2 から、拠点 PC の画面共有を見ている管理者のポインタも拡張から stdin の `pointer` で届く (カメラの見る人でなくてよい。
-//! カメラが無い PC では拡張がポインタのためだけに host を起動する)。
+//! 拠点 PC の画面共有を見ている管理者のマウスは、拡張から stdin の `pointer` で届き、この PC の本物のカーソルを動かして
+//! 左クリックする (`pointer`、0.5.3〜。動かすのは Windows だけ・PC の中で 1 つの host だけ)。カメラが無い PC では
+//! 拡張がこのためだけに host を起動する。
 //!
 //! 見る側は同じデータチャネルの `{"type":"hello"}` で `caps` (首振り・通話・自己更新) の送り直しを頼める (0.4.7〜)。
 //!
@@ -209,7 +208,7 @@ fn main() {
             }
             // 画面共有の見る側から拡張経由で来たポインタ (config は要らない)
             Some(Ok(In::Pointer { viewer_id, pointer: p })) => {
-                pointer.on_message(&pointer::ext_id(&viewer_id), &p.to_string(), Instant::now(), &mut |message| {
+                pointer.on_message(&viewer_id, &p.to_string(), Instant::now(), &mut |message| {
                     out(Out::Log { message })
                 });
             }
@@ -338,12 +337,8 @@ fn main() {
                     Some((_, Ok(cmd))) => replies.extend(ptz_ctl.command(&viewer_id, cmd, now)),
                 }
             }
-            for text in v.take_pointer() {
-                pointer.on_message(&viewer_id, &text, now, &mut |message| out(Out::Log { message }));
-            }
         }
-        // ポインタ: 離れた人のものを消し、間引いた move を描き、3 秒 move が無い人を消す
-        pointer.retain(&hub.ids(), &mut |message| out(Out::Log { message }));
+        // 画面共有のポインタ: 間引いた move を動かし、3 秒 move が無ければ区切る
         pointer.poll(now, &mut |message| out(Out::Log { message }));
         if let Some(p) = &ptz {
             while let Ok((job, result)) = p.rx.try_recv() {

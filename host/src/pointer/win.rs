@@ -1,11 +1,12 @@
-//! ポインタの窓 (Windows)。専用のスレッドで Win32 のメッセージループを回し、`Draw` をチャネルで受ける。
+//! カーソルを動かす・押す・波紋 (Windows)。専用のスレッドで Win32 のメッセージループを回し、`Draw` をチャネルで受ける。
 //!
-//! - 見る人 (枠) ごとに 32x32 の窓: `WS_POPUP` + `WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
-//!   WS_EX_NOACTIVATE` (最前面・半透明・クリックは下の窓へ素通し・タスクバーに出ない・前に出ても入力を奪わない)。
-//!   `SetWindowRgn` で丸く切り抜き、その人の色で塗って白い縁を描く。動かすのは `SetWindowPos(SWP_NOACTIVATE)`
-//! - クリックは同じ作りの窓をもう 1 枚 (枠ごと) 使い、輪を広げながら薄くして消す (波紋)
-//! - 割合 → 画面座標の変換先はプライマリモニター (`MonitorFromPoint` + `GetMonitorInfoW`。毎回引くので解像度の変更に追従する)
-//! - 画面のキャプチャから外す (`WDA_EXCLUDEFROMCAPTURE`) ことはしない: 画面共有の見る側にも映ってよい
+//! - カーソル: `SetCursorPos` で本物のカーソルを動かす。押すのは `SendInput` (左ボタンの down → up)
+//! - 波紋: 押した所に、送り手の色の輪を広げながら薄くして消す窓を出す。`WS_POPUP` + `WS_EX_TOPMOST | WS_EX_LAYERED |
+//!   WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` (最前面・半透明・クリックは下の窓へ素通し・タスクバーに出ない・
+//!   入力を奪わない)。`SetWindowRgn` で輪の形に切り抜き、`SetWindowPos(SWP_NOACTIVATE)` で広げる
+//! - 割合 → 画面座標の変換先はプライマリモニター (`MonitorFromPoint` + `GetMonitorInfoW`。毎回引くので解像度の変更に追従する)。
+//!   座標は物理ピクセル (起動時に Per-Monitor v2)
+//! - 画面のキャプチャから外す (`WDA_EXCLUDEFROMCAPTURE`) ことはしない: 画面共有の見る側にも波紋が映る
 
 use std::mem::{size_of, zeroed};
 use std::ptr::null;
@@ -13,27 +14,25 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cam_pointer::{Rect, COLORS, SLOTS};
+use cam_pointer::{Pos, Rect, COLORS, SLOTS};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CombineRgn, CreateEllipticRgn, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint, FillRect, GetMonitorInfoW,
-    GetStockObject, MonitorFromPoint, SelectObject, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, NULL_BRUSH, PAINTSTRUCT, PS_SOLID,
-    RGN_DIFF,
+    BeginPaint, CombineRgn, CreateEllipticRgn, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW, MonitorFromPoint,
+    SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, RGN_DIFF,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetWindowLongPtrW, PeekMessageW, RegisterClassW,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, MSG,
-    PM_REMOVE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SetCursorPos, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HWND_TOPMOST,
+    LWA_ALPHA, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::Draw;
 
-/// ポインタの窓の大きさ (物理ピクセル)
-const SIZE: i32 = 32;
-/// ポインタの不透明度 (0〜255)
+/// 波紋の不透明度の始め (0〜255)
 const ALPHA: u8 = 230;
 /// 波紋: 半径 START → END を DURATION で広げ、不透明度を ALPHA → 0 に。輪の太さは RING
 const RIPPLE_START: i32 = 10;
@@ -43,11 +42,9 @@ const RIPPLE_DURATION: Duration = Duration::from_millis(450);
 /// 波紋を動かしている間の 1 コマ (約 60fps)。動かしていない間は命令を待つだけ
 const TICK: Duration = Duration::from_millis(16);
 const IDLE_TICK: Duration = Duration::from_millis(250);
-/// GWLP_USERDATA の印: 波紋の窓 (縁を描かずに塗るだけ)
-const RIPPLE_FLAG: isize = 1 << 30;
 
 pub fn set_dpi_awareness() {
-    // 失敗 (既に設定済み・古い Windows) しても描くことはできる (座標がずれうるだけ)
+    // 失敗 (既に設定済み・古い Windows) しても動かせる (座標がずれうるだけ)
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
@@ -72,6 +69,22 @@ struct Ripple {
     started: Option<Instant>,
 }
 
+/// プライマリモニター上の位置へ本物のカーソルを動かす
+fn move_cursor(pos: Pos) {
+    let (x, y) = cam_pointer::to_screen(pos, primary());
+    unsafe { SetCursorPos(x, y) };
+}
+
+/// 今のカーソルの位置で左クリック (down → up)
+fn left_click() {
+    let input = |flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    };
+    let inputs = [input(MOUSEEVENTF_LEFTDOWN), input(MOUSEEVENTF_LEFTUP)];
+    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+}
+
 fn run(rx: Receiver<Draw>) {
     let class = wide("AlcCamPointer");
     let title = wide("alc-cam pointer");
@@ -84,7 +97,7 @@ fn run(rx: Receiver<Draw>) {
         ..unsafe { zeroed() }
     };
     unsafe { RegisterClassW(&wc) };
-    let create = |data: isize| -> HWND {
+    let create = |color: u32| -> HWND {
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -93,8 +106,8 @@ fn run(rx: Receiver<Draw>) {
                 WS_POPUP,
                 0,
                 0,
-                SIZE,
-                SIZE,
+                1,
+                1,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 hinst,
@@ -103,15 +116,14 @@ fn run(rx: Receiver<Draw>) {
         };
         if !hwnd.is_null() {
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, data);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, color as isize);
                 SetLayeredWindowAttributes(hwnd, 0, ALPHA, LWA_ALPHA);
             }
         }
         hwnd
     };
 
-    // 窓は使うときに作る (見る人が出すまで何も無い)
-    let mut dots: [HWND; SLOTS] = [std::ptr::null_mut(); SLOTS];
+    // 波紋の窓は送り手 (枠) ごとに、使うときに作る
     let mut ripples: [Option<Ripple>; SLOTS] = Default::default();
     loop {
         pump();
@@ -121,46 +133,24 @@ fn run(rx: Receiver<Draw>) {
             Err(RecvTimeoutError::Timeout) => None,
             // host が終わる (Pointer が落ちた): 窓を全部畳んで終わる
             Err(RecvTimeoutError::Disconnected) => {
-                for hwnd in dots.into_iter().chain(ripples.iter().flatten().map(|r| r.hwnd)) {
-                    if !hwnd.is_null() {
-                        unsafe { DestroyWindow(hwnd) };
-                    }
+                for r in ripples.iter().flatten().filter(|r| !r.hwnd.is_null()) {
+                    unsafe { DestroyWindow(r.hwnd) };
                 }
                 return;
             }
         };
         for d in first.into_iter().chain(rx.try_iter()) {
             match d {
-                Draw::Show { slot, pos } => {
-                    let slot = slot % SLOTS;
-                    if dots[slot].is_null() {
-                        dots[slot] = create(colorref(slot) as isize);
-                        if dots[slot].is_null() {
-                            continue;
-                        }
-                        let rgn = unsafe { CreateEllipticRgn(0, 0, SIZE + 1, SIZE + 1) };
-                        // 切り抜きの region は窓が持つ (消さない)
-                        unsafe { SetWindowRgn(dots[slot], rgn, 1) };
-                    }
-                    let (x, y) = cam_pointer::to_screen(pos, primary());
-                    let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-                    unsafe { SetWindowPos(dots[slot], HWND_TOPMOST, x - SIZE / 2, y - SIZE / 2, 0, 0, flags) };
+                Draw::Cursor { pos } => move_cursor(pos),
+                Draw::Press { pos } => {
+                    move_cursor(pos);
+                    left_click();
                 }
-                Draw::Click { slot, pos } => {
+                Draw::Ripple { slot, pos } => {
                     let slot = slot % SLOTS;
-                    let r = ripples[slot].get_or_insert_with(|| Ripple {
-                        hwnd: create(colorref(slot) as isize | RIPPLE_FLAG),
-                        center: (0, 0),
-                        started: None,
-                    });
+                    let r = ripples[slot].get_or_insert_with(|| Ripple { hwnd: create(colorref(slot)), center: (0, 0), started: None });
                     r.center = cam_pointer::to_screen(pos, primary());
                     r.started = Some(Instant::now());
-                }
-                Draw::Hide { slot } => {
-                    let hwnd = dots[slot % SLOTS];
-                    if !hwnd.is_null() {
-                        unsafe { ShowWindow(hwnd, SW_HIDE) };
-                    }
                 }
             }
         }
@@ -203,6 +193,7 @@ fn animate(r: &mut Ripple) {
         CombineRgn(outer, outer, inner, RGN_DIFF);
         DeleteObject(inner);
         SetWindowPos(r.hwnd, HWND_TOPMOST, r.center.0 - radius, r.center.1 - radius, d, d, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        // 切り抜きの region は窓が持つ (消さない)
         SetWindowRgn(r.hwnd, outer, 1);
         SetLayeredWindowAttributes(r.hwnd, 0, (ALPHA as f32 * (1.0 - t)) as u8, LWA_ALPHA);
     }
@@ -222,29 +213,19 @@ fn primary() -> Rect {
     }
 }
 
+/// 波紋の窓: 送り手の色で全面を塗る (見えるのは輪の region の中だけ)
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg != WM_PAINT {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    let color = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32;
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc: RECT = zeroed();
     GetClientRect(hwnd, &mut rc);
-    // その人の色で全面を塗る (見えるのは region の中だけ)
-    let brush = CreateSolidBrush((data & 0xFF_FFFF) as u32);
+    let brush = CreateSolidBrush(color);
     FillRect(hdc, &rc, brush);
     DeleteObject(brush);
-    // ポインタには白い縁 (暗い画面でも明るい画面でも見える)。波紋は塗るだけ
-    if data & RIPPLE_FLAG == 0 {
-        let pen = CreatePen(PS_SOLID, 3, 0x00FF_FFFF);
-        let old_pen = SelectObject(hdc, pen);
-        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        Ellipse(hdc, 1, 1, rc.right - 1, rc.bottom - 1);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        DeleteObject(pen);
-    }
     EndPaint(hwnd, &ps);
     0
 }

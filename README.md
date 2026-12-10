@@ -64,7 +64,7 @@ WebRTC (P2P) で見る側へ届ける。alc-gw (Go の常駐アプリ) を置か
 | `crates/cam-mp4/` | MP4 を再エンコードせずに切ってつなぐ (moov を読み、出力の頭と写す区間を返す。I/O を持たない) |
 | `crates/cam-ptz/` | 首振り (パン・チルト・プリセット) の命令の交通整理と CGI (HTTP Digest) の組み立て (I/O を持たない)。見る側とはデータチャネル `ptz` |
 | `crates/cam-audio/` | 音声: カメラの AAC → PCMU (聞く)、見る側の PCMU → AAC (`audio/transmit.cgi` へ話す)、通話の順番 (1 人だけ・後から押した人が優先)。I/O を持たない。`docs/host-protocol.md` の「音声」 |
-| `crates/cam-pointer/` | リモートポインタ: データチャネル `pointer` の解析・黒帯の補正・割合 → 画面座標・30Hz の間引き・見る人ごとの色と 3 秒で消す (I/O を持たない)。窓を出すのは `host/src/pointer.rs` (Windows だけ)。`docs/host-protocol.md` の「リモートポインタ」 |
+| `crates/cam-pointer/` | 画面共有のマウス: `pointer` の解析・黒帯の補正 (見る側の式の正本)・割合 → 画面座標・30Hz の間引き・送り手ごとの色 (I/O を持たない)。カーソルを動かし押すのは `host/src/pointer.rs` (Windows だけ)。`docs/host-protocol.md` の「画面共有のマウス」 |
 | `ingest/` | SD 録画の時間指定の切り出しを R2 に置く Worker `alc-cam-sd-ingest` (wasm32、別 workspace) |
 
 ## 拠点 PC への入れ方 (Windows)
