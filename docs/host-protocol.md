@@ -25,7 +25,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `stop` | `viewer_id` | `peer_left {role: admin, viewer_id}` の時。cam-room の WebSocket が切れた時は居た全員ぶん。その人の PeerConnection だけ畳む (最後の 1 人でも RTSP は張ったまま) |
 | `sdp_answer` | `viewer_id`, `sdp` | cam-room から answer が来た時 |
 | `ice_candidate` | `viewer_id`, `candidate` (RTCIceCandidateInit) | 見る側が trickle で送ってきた時 (任意。読めなければ捨てる) |
-| `pointer` | `viewer_id`, `pointer` (`{t, x, y}`) | 拠点 PC の画面共有の見る側のリモートポインタ (0.5.2〜)。拡張の `cam_pointer` から。下の「リモートポインタ」。カメラの host が無ければ拡張がこれだけのために起動する (`config` は送らない) |
+| `pointer` | `viewer_id`, `pointer` (`{t, x, y}`) | 拠点 PC の画面共有を見ている管理者のマウス (0.5.2〜)。拡張の `cam_pointer` から。この PC の本物のカーソルを動かし、click で左クリックする (0.5.3〜。下の「画面共有のマウス」)。カメラの host が無ければ拡張がこれだけのために起動する (`config` は送らない) |
 | `update_check` | — | 6 時間ごととパネルの「今すぐ確認」。配信中は動いている host へ。host が動いていなければ (停止・待機・担当カメラ待ち) 拡張はこれだけのために起動し (`config` は送らない = RTSP は張らない)、`update` の答えが来たら切る |
 
 知らない `viewer_id` の `sdp_answer` / `ice_candidate` は無視して `log` を返す。上限を超える `start` は断って `peer` (`closed: true`) を返す (0.4.6 までは `log`)。
@@ -51,8 +51,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
    別スレッドで、`start` の処理は答えを待たずに戻り `peer` (STUN で外のアドレスを確認中) を返す。答え (最大 1.5 秒) を待つ間も
    既に見ている人の映像・ICE は止まらない (0.4.7 までは main の巡が止まり、見ている人が途切れとみなしてつなぎ直していた。
    Refs ippoan/alc-app#831)。srflx 候補は NAT がローカルの port ごとに付けた対応なので、別の UDP で聞いた答えは使わない
-3. 答えが来たら (取れなかったときも) host 候補 + srflx 候補を入れた offer (映像 H.264 sendonly + 音声 PCMU sendrecv + データチャネル `ptz`、
-   0.5.1 から `pointer` も) を作って返す。
+3. 答えが来たら (取れなかったときも) host 候補 + srflx 候補を入れた offer (映像 H.264 sendonly + 音声 PCMU sendrecv + データチャネル `ptz`) を作って返す。
    音声は映像と同じ stream id (`alc-cam`) なので、`event.streams[0]` を video に付けるだけの見る側でも映像は変わらない
 4. answer を受け、ICE が繋がったら H.264 をそのまま (再エンコードなし) 送る。カメラの音は PCMU 20ms ごと (下の「音声」)。
    0.4.10 から、溜めた GOP はデータチャネル `ptz` が開いてから流し始める (開かない古い見る側には繋がって 2 秒後)。
@@ -242,68 +241,48 @@ e2e の偽カメラ (`test/fake-rtsp.mjs` / `test/fake-cgi.mjs`) は AAC 32kHz �
   exe を入れたら見る人が居ても `restart` する
 - 入れ替え済みの exe と同じもの (SHA256 が同じ) は落とし直さない (待ちの間の確認し直しで 5MB を繰り返し落とさない)
 
-## 見る側 → 拠点 PC の画面: リモートポインタ (データチャネル `pointer`、0.5.1〜)
+## 画面共有のマウス: 管理者がこの PC のカーソルを動かし、クリックする (stdin の `pointer`、0.5.2〜。本物のカーソルは 0.5.3〜)
 
-**届き方は 2 つ**。どちらも同じ形・同じ描き方:
+管理者が拠点 PC の画面共有 (alc-app の画面共有。映像は host と関係の無い別の PeerConnection) を見ながら、映像の上でマウスを
+動かす・押すと、**この PC の本物のカーソルが動き、左クリックされる**。押した所には送り手の色の波紋が 1 回出る。
+カメラには繋がない。道筋:
 
-1. **画面共有から (0.5.2〜、alc-app の画面共有はこちら)**: 管理者の画面共有の見る側 → 画面共有のデータチャネル → 拠点 PC の
-   画面共有のアプリ → 同じ PC の alc の画面 → 拡張 (`cam_pointer`、`docs/extension-messages.md`) → host の stdin の `pointer`。
-   カメラに繋がなくてよい。id は `ext:<viewer_id>` で、カメラの見る人とは別に色を割り当てる (見る人の一覧では消さず、3 秒で消える)
-2. **カメラの映像の見る側から (0.5.1〜)**: 下のデータチャネル `pointer`
-
-管理者が拠点 PC の画面共有 (alc-app の画面共有。映像は別の PeerConnection) を見ながら、その画面の上に**見る人ごとの色の丸**を
-出して「ここを押して」と指せる。運ぶのはカメラの映像と同じ PeerConnection のもう 1 本のデータチャネル `pointer`
-(ordered・reliable、host の offer に `ptz` と並べて入れる)。**拡張・cam-room は関わらない**。向きは見る側 → host だけ
-(host からは何も返さない)。0.5.0 までの host は `pointer` を出さないので、見る側は `datachannel` で届かなければ何もしない。
-`pointer` を知らない見る側 (alc-app の今の版・古い viewer.html) はラベルが `ptz` でないチャネルを捨てるので影響しない。
-
-見る側 → host (1 通 1 個の JSON 文字列。キーは `t`):
-
-| t | 中身 | 意味 |
-|---|---|---|
-| `move` | `x`, `y` (0..1) | 共有している画面に対する割合 (左上 0,0・右下 1,1)。**最大 30Hz に間引いて送る** (止まった位置は遅れてでも必ず送る) |
-| `click` | `x`, `y` (0..1) | その位置へ動かして波紋を 1 回出す (間引かない) |
-| `hide` | — | 消す (マウスが映像の外・黒帯の上に出た、見る側の画面を閉じる等) |
-
-```json
-{"t":"move","x":0.5,"y":0.25}
-{"t":"click","x":0.75,"y":0.5}
-{"t":"hide"}
+```
+管理者の画面共有ビュー → 画面共有のデータチャネル → この PC の画面共有のアプリ → (見えない iframe・BroadcastChannel。鍵と同じ道)
+→ 同じ PC の alc の画面 → 拡張 cam_pointer (docs/extension-messages.md) → host の stdin の pointer → カーソル
 ```
 
-- 範囲外の `x`・`y` は端に寄せる。数でない・欠けている・**知らない `t`** は黙って捨てる (後方互換: 見る側が後から種類を足しても古い host は無視する)
-- **3 秒 move (か click) が来なければ host が消す** (見る側が hide を送らずに居なくなった・タブが凍った)。マウスを止めたままでも 3 秒で消える
-- 色は見る人ごとに固定 (赤・青・緑・橙の 4 色 = 見る人の上限)。来た順に空いている色を割り当て、その人が離れる (cam-room を抜ける・
-  PeerConnection が畳まれる) まで変えない
-- host も念のため 30Hz に間引いて描く (最後の位置優先、`cam_pointer::Board`)
+`pointer` (1 通 1 個の JSON。キーは `t`):
 
-見る側の割合の出し方 (alc-app の画面共有の映像、実装例は `test/viewer.html` の `pointerPos`):
+| t | 中身 | すること |
+|---|---|---|
+| `move` | `x`, `y` (0..1) | 共有している画面 (プライマリモニター) に対する割合の位置へカーソルを動かす (`SetCursorPos`)。見る側は最大 30Hz に間引く |
+| `click` | `x`, `y` (0..1) | その位置へ動かして左クリック (`SendInput`、down → up)。押した所に波紋 |
+| `hide` | — | 何もしない (管理者のマウスが映像から外れた) |
 
-- `<video>` は object-fit: contain なので、要素の中の位置から**黒帯を除いた映像の範囲**に対する割合を出す。
-  scale = min(要素の幅 / videoWidth, 要素の高さ / videoHeight)、映像の表示幅 dw = videoWidth × scale (高さも同じ)、
-  x = (要素の左からの位置 − (要素の幅 − dw) / 2) / dw。0..1 を外れたら黒帯の上 → `hide`。式は `crates/cam-pointer` の `contain` と同じ
-- mousemove → `move` (33ms 間隔に間引き)、click → `click`、mouseleave・黒帯 → `hide`
+```json
+{"type":"pointer","viewer_id":"screen-share","pointer":{"t":"move","x":0.5,"y":0.25}}
+```
 
-host の中 (`host/src/pointer.rs`、解析・間引き・色・自動の非表示は `crates/cam-pointer`。I/O を持たない):
+- 範囲外の `x`・`y` は端に寄せる。数でない・欠けている・**知らない `t`** は黙って捨てる (後方互換)
+- host も 30Hz に間引く (最後の位置優先、`cam_pointer::Board`)。3 秒 move (か click) が来なければ区切る (カーソルはそのまま)
+- この PC の人のマウス・クリックはいつもどおり効く。カーソルは 1 つなので、管理者が動かした瞬間はそちらへ飛ぶ。
+  波紋の窓はクリックを素通しにし、入力を奪わない (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`)
+- 管理者権限で動いている窓 (UAC の確認・管理者で開いたアプリ) は Windows の決まり (UIPI) で押せない
+- 起動時に `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` (座標は物理ピクセル)。変換先は**プライマリモニター**
+  (`MonitorFromPoint` + `GetMonitorInfoW`。画面共有で「画面全体」に選ぶ画面と同じ前提)
+- 波紋は画面のキャプチャに映る (`WDA_EXCLUDEFROMCAPTURE` は使わない)。管理者にも押した所が見える
+- 1 台の PC でカメラごとに host が動くので、**動かすのは 1 つの host だけ**。動かしている間だけ一時フォルダの
+  `alc-cam-host-pointer.lock` の排他ロック (カメラの印と同じ `File::try_lock`、`host/src/lock.rs`) を持ち、3 秒来なければ外す。
+  取れない host は動かさない (`log` に 1 回だけ)。印のファイル自体が扱えなければ印なしで動かす
+- 動かすのは **Windows だけ** (`host/src/pointer/win.rs`)。他の OS は `log` だけ (e2e はこれを見る)
+- 0.5.1・0.5.2 にあったカメラの PeerConnection のデータチャネル `pointer` (色の丸を出すだけ) は、使う見る側が無いので 0.5.3 で外した
 
-- 描くのは **Windows だけ**。専用のスレッドで Win32 のメッセージループを回し、チャネルで描き方を受ける。見る人ごとに 32x32 の窓
-  (`WS_POPUP` + `WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`: 最前面・半透明・
-  クリックは下の窓へ素通し・タスクバーに出ない・入力を奪わない) を `SetWindowRgn` で丸く切り抜いてその人の色で塗り (白い縁)、
-  `SetWindowPos(SWP_NOACTIVATE)` で動かす。クリックは同じ作りの窓で輪を 0.45 秒広げながら薄くする
-- 起動時に `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` (座標は物理ピクセル)。割合 → 画面座標の変換先は
-  **プライマリモニター** (`MonitorFromPoint` + `GetMonitorInfoW`。画面共有で「画面全体」に選ぶ画面と同じ前提)
-- ポインタは画面のキャプチャに映ってよい (`WDA_EXCLUDEFROMCAPTURE` は使わない)。画面共有の見る側に自分の丸が見える
-- 1 台の PC でカメラごとに host が動くので、**画面に出すのは 1 つの host だけ**。出している間だけ一時フォルダの
-  `alc-cam-host-pointer.lock` の排他ロック (カメラの印と同じ `File::try_lock`、`host/src/lock.rs`) を持ち、全員のポインタが
-  消えたら外す。取れない host は描かない (`log` に 1 回だけ)。印のファイル自体が扱えなければ印なしで描く
-- Windows 以外は描かない (`log` だけ。e2e はこれを見る)
-
-拡張へ返す `log` (拡張の console に `[host <カメラ名>]` で出る):
+拡張へ返す `log` (拡張の console に `[host <カメラ名>]`、ポインタのためだけの host は `[host pointer]` で出る):
 
 | message | いつ |
 |---|---|
-| `見る人 <id>: ポインタを表示 (色 <1〜4>・x=<割合> y=<割合>)` | 消えていた (か初めての) ところから出した |
-| `見る人 <id>: ポインタでクリック (x=… y=…)` | click |
-| `見る人 <id>: ポインタを消しました (見る側の hide / 3 秒 move なし / 見る人が離れた)` | 消した |
-| `ポインタは同じ PC の他の host が出しているので、この host は出しません` | 印が取れなかった (取れるまで繰り返さない) |
-| `ポインタを画面に描くのは Windows だけです (この OS ではログだけ)` | Windows 以外で最初に描こうとした |
+| `<viewer_id>: カーソルを動かします (x=<割合> y=<割合>)` | 区切りの後の最初の move |
+| `<viewer_id>: 左クリック (x=… y=…)` | click |
+| `カーソルは同じ PC の他の host が動かしているので、この host は動かしません` | 印が取れなかった (取れるまで繰り返さない) |
+| `カーソルを動かすのは Windows だけです (この OS ではログだけ)` | Windows 以外で最初に動かそうとした |

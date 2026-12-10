@@ -1,9 +1,10 @@
-//! 見る側 → 拠点 PC の画面へのリモートポインタ。I/O を持たない (窓は host の `pointer.rs` が Windows だけで出す)。
+//! 画面共有のマウス: 管理者が拠点 PC の画面共有の映像の上で動かす・押すと、その PC の本物のカーソルが動き・押される。
+//! I/O を持たない (カーソルを動かし押すのは host の `pointer.rs` が Windows だけで)。
 //!
-//! - 見る側は画面共有の映像 (`<video>`、object-fit: contain) の上の mousemove / click を、黒帯を除いた映像に対する
-//!   割合 (0..1) に直し ([`contain`])、映像と同じ PeerConnection のデータチャネル `pointer` で送る。move は最大 30Hz
-//! - host は 1 通ずつ [`parse`] し、[`Board`] が見る人ごとの印 (色・最後の move・間引き) を持つ。
-//!   3 秒 ([`IDLE`]) move が来なければ消す。割合 → 画面座標は [`to_screen`] (変換先はプライマリモニター)
+//! - 見る側 (alc-app の画面共有) は映像 (`<video>`、object-fit: contain) の上の mousemove / click を、黒帯を除いた映像に対する
+//!   割合 (0..1) に直し ([`contain`] と同じ式)、画面共有 → alc の画面 → 拡張 (`cam_pointer`) → host の stdin で届ける。move は最大 30Hz
+//! - host は 1 通ずつ [`parse`] し、[`Board`] が送り手ごとの状態 (波紋の色・最後の move・間引き) を持つ。
+//!   3 秒 ([`IDLE`]) move が来なければ区切る。割合 → 画面座標は [`to_screen`] (変換先はプライマリモニター)
 //!
 //! メッセージ (JSON、見る側 → host。`t` 以外の欄は種類ごと):
 //!

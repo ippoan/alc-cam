@@ -1,49 +1,48 @@
-//! 見る側 → 拠点 PC の画面へのリモートポインタ。見る人ごとのデータチャネル `pointer` の 1 通を
-//! `cam_pointer::Board` に当て、出す・動かす・波紋・消すを描く側へ送る。
+//! 拠点 PC の画面共有を見ている管理者のマウスで、この PC の**本物のカーソルを動かし、左クリックする** (0.5.3〜)。
 //!
-//! - 描くのは Windows だけ (`win.rs`: 専用のスレッドで Win32 のメッセージループを回し、最前面・透明・クリック透過の
-//!   小さい窓を見る人ごとに出す)。他の OS は描かない (ログだけ出す。e2e はこれを見る)
-//! - 1 台の PC でカメラごとに host が動くので、画面に出すのは 1 つの host だけ。出している間だけ印
-//!   (`lock::pointer_path`、カメラの印と同じ排他ロック) を持ち、全員のポインタが消えたら外す。取れなければ
-//!   他の host が出しているので、この host は描かない (ログに 1 回だけ残す)
-//! - ポインタは画面のキャプチャに映ってよい (画面共有の見る側が自分のポインタの位置を確かめられる)
-//! - 届き方は 2 つ: カメラの見る人のデータチャネル `pointer` (id = cam-room の viewer_id) と、拡張からの `pointer`
-//!   (0.5.2〜。拠点 PC の画面共有の見る側から拡張経由。id は [`ext_id`] で前に `ext:` を付けて分ける。
-//!   カメラの見る人ではないので [`Pointer::retain`] では消さず、3 秒 move が無ければ消える)
+//! 道筋: 管理者の画面 (alc-app の画面共有) → 画面共有のデータチャネル → この PC の画面共有のアプリ → 同じ PC の alc の画面 →
+//! 拡張 (`cam_pointer`) → host の stdin の `pointer` → ここ。中身は `{"t":"move"|"click","x","y"}` / `{"t":"hide"}`
+//! (`cam_pointer::parse`。割合は共有している画面 = プライマリモニターに対する 0..1)。
+//!
+//! - move: カーソルをそこへ動かす (`SetCursorPos`)。30Hz に間引く (`cam_pointer::Board`)
+//! - click: そこへ動かして左クリック (`SendInput`)。押した所に送り手の色の波紋を 1 回出す (押したことが相手にも分かる)
+//! - hide・3 秒 move が無い: 何もしない (カーソルはそのまま。この PC の人がそのまま使える)
+//! - この PC の人のマウス・クリックはいつもどおり効く (カーソルは 1 つなので、管理者が動かした瞬間はそちらへ飛ぶ)。
+//!   波紋の窓はクリックを素通しにし (`WS_EX_TRANSPARENT`)、入力を奪わない
+//! - 動かすのは Windows だけ (`win.rs`)。他の OS はログだけ (e2e はこれを見る)
+//! - 1 台の PC でカメラごとに host が動くので、動かすのは 1 つの host だけ。動かしている間だけ印 (`lock::pointer_path`、
+//!   カメラの印と同じ排他ロック) を持ち、3 秒 move が無ければ外す。取れなければ他の host が動かしているので、この host は何もしない
+//! - 管理者権限で動いている窓 (UAC の確認・管理者で開いたアプリ) は Windows の決まり (UIPI) で押せない
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use cam_pointer::{Board, Change, Hidden, Pos};
+use cam_pointer::{Board, Change, Pos};
 
 use crate::lock;
 
 #[cfg(windows)]
 mod win;
 
-const EXT_PREFIX: &str = "ext:";
-
-/// 拡張から来たポインタの id (カメラの見る人の viewer_id とぶつからないように分ける)
-pub fn ext_id(viewer_id: &str) -> String {
-    format!("{EXT_PREFIX}{viewer_id}")
-}
-
-/// 描く側への命令。`slot` が色と窓の番号 (`cam_pointer::COLORS`)
+/// 動かす側への命令
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Draw {
-    Show { slot: usize, pos: Pos },
-    Click { slot: usize, pos: Pos },
-    Hide { slot: usize },
+    /// 本物のカーソルをそこへ動かす
+    Cursor { pos: Pos },
+    /// 本物のカーソルをそこへ動かして左クリック
+    Press { pos: Pos },
+    /// そこに波紋を 1 回 (`slot` が色。`cam_pointer::COLORS`)
+    Ripple { slot: usize, pos: Pos },
 }
 
-/// 起動時に 1 回 (Windows だけ): 窓の座標を物理ピクセルで扱う (Per-Monitor v2)
+/// 起動時に 1 回 (Windows だけ): 座標を物理ピクセルで扱う (Per-Monitor v2)
 pub fn init() {
     #[cfg(windows)]
     win::set_dpi_awareness();
 }
 
-/// 描く側を起こす。Windows 以外は描かない (None)
+/// 動かす側を起こす。Windows 以外は動かさない (None)
 fn spawn_drawer() -> Option<Sender<Draw>> {
     #[cfg(windows)]
     return win::spawn();
@@ -53,10 +52,10 @@ fn spawn_drawer() -> Option<Sender<Draw>> {
 
 /// 印の持ち方
 enum Hold {
-    /// 持っていない (誰のポインタも出ていない・他の host が持っている)
+    /// 持っていない (誰も動かしていない・他の host が持っている)
     No,
     Locked(#[allow(dead_code)] lock::Lock),
-    /// 印のファイル自体が扱えない: 描くのを止めないよう印なしで出す
+    /// 印のファイル自体が扱えない: 止めないよう印なしで動かす
     Unlocked,
 }
 
@@ -64,10 +63,10 @@ pub struct Pointer {
     board: Board,
     lock_path: PathBuf,
     hold: Hold,
-    /// 他の host が出していると伝えた (印が取れるまで繰り返さない)
+    /// 他の host が動かしていると伝えた (印が取れるまで繰り返さない)
     told_busy: bool,
     drawer: Option<Sender<Draw>>,
-    /// 描く側を起こした (Windows 以外・起こせなかったときも 1 回だけ)
+    /// 動かす側を起こした (Windows 以外・起こせなかったときも 1 回だけ)
     spawned: bool,
     spawn: Box<dyn FnMut() -> Option<Sender<Draw>>>,
 }
@@ -83,7 +82,7 @@ impl Pointer {
         Self { board: Board::default(), lock_path, hold: Hold::No, told_busy: false, drawer: None, spawned: false, spawn }
     }
 
-    /// 見る側からの 1 通。読めないもの・知らない `t` は捨てる
+    /// 拡張から来た 1 通 (`viewer_id` は送り手。波紋の色を分ける)。読めないもの・知らない `t` は捨てる
     pub fn on_message(&mut self, viewer_id: &str, text: &str, now: Instant, log: &mut dyn FnMut(String)) {
         let Some(msg) = cam_pointer::parse(text) else {
             return;
@@ -92,31 +91,15 @@ impl Pointer {
         self.handle(changes, log);
     }
 
-    /// 巡ごと: 間引いて溜めた move を描き、3 秒 move が無い人を消す
+    /// 巡ごと: 間引いて溜めた move を動かし、3 秒 move が無ければ印を外す
     pub fn poll(&mut self, now: Instant, log: &mut dyn FnMut(String)) {
         let changes = self.board.poll(now);
         self.handle(changes, log);
     }
 
-    /// 見る人が離れた
-    pub fn forget(&mut self, viewer_id: &str, log: &mut dyn FnMut(String)) {
-        let changes = self.board.forget(viewer_id);
-        self.handle(changes, log);
-    }
-
-    /// どれか出ている (main は出ている間、巡を短くして間引いた move と 3 秒の非表示を遅らせない)
+    /// 動かしている途中 (main は巡を短くして、間引いた move と 3 秒の区切りを遅らせない)
     pub fn is_active(&self) -> bool {
         self.board.any_visible()
-    }
-
-    /// `ids` (今居る見る人) に居ない人のポインタを消して枠を空ける。拡張から来たもの (`ext:`) は対象外。見る人を外す道 (stop・切断・映像の失敗) は
-    /// いくつもあるので、main は巡ごとにこれで揃える
-    pub fn retain(&mut self, ids: &[String], log: &mut dyn FnMut(String)) {
-        for viewer in self.board.viewers() {
-            if !viewer.starts_with(EXT_PREFIX) && !ids.contains(&viewer) {
-                self.forget(&viewer, log);
-            }
-        }
     }
 
     fn handle(&mut self, changes: Vec<Change>, log: &mut dyn FnMut(String)) {
@@ -125,47 +108,39 @@ impl Pointer {
         }
         for c in &changes {
             match c {
-                Change::Show { viewer, slot, pos, first: true } => {
-                    log(format!("見る人 {viewer}: ポインタを表示 (色 {}・x={:.3} y={:.3})", slot + 1, pos.x, pos.y))
+                Change::Show { viewer, pos, first: true, .. } => {
+                    log(format!("{viewer}: カーソルを動かします (x={:.3} y={:.3})", pos.x, pos.y))
                 }
-                Change::Click { viewer, pos, .. } => log(format!("見る人 {viewer}: ポインタでクリック (x={:.3} y={:.3})", pos.x, pos.y)),
-                Change::Hide { viewer, why, .. } => {
-                    let why = match why {
-                        Hidden::Asked => "見る側の hide",
-                        Hidden::Idle => "3 秒 move なし",
-                        Hidden::Left => "見る人が離れた",
-                    };
-                    log(format!("見る人 {viewer}: ポインタを消しました ({why})"))
-                }
-                Change::Show { .. } => {}
+                Change::Click { viewer, pos, .. } => log(format!("{viewer}: 左クリック (x={:.3} y={:.3})", pos.x, pos.y)),
+                Change::Show { .. } | Change::Hide { .. } => {}
             }
         }
-        // 印は出している間だけ持つ
+        // 印は動かしている間だけ持つ
         if self.board.any_visible() && matches!(self.hold, Hold::No) {
             self.hold = match lock::acquire(&self.lock_path, "ポインタ") {
                 Ok(Some(l)) => Hold::Locked(l),
                 Ok(None) => {
                     if !std::mem::replace(&mut self.told_busy, true) {
-                        log("ポインタは同じ PC の他の host が出しているので、この host は出しません".into());
+                        log("カーソルは同じ PC の他の host が動かしているので、この host は動かしません".into());
                     }
                     Hold::No
                 }
                 Err(e) => {
-                    log(format!("{e}。印なしでポインタを出します"));
+                    log(format!("{e}。印なしでカーソルを動かします"));
                     Hold::Unlocked
                 }
             };
         }
         if !matches!(self.hold, Hold::No) {
             for c in changes {
-                self.draw(
-                    match c {
-                        Change::Show { slot, pos, .. } => Draw::Show { slot, pos },
-                        Change::Click { slot, pos, .. } => Draw::Click { slot, pos },
-                        Change::Hide { slot, .. } => Draw::Hide { slot },
-                    },
-                    log,
-                );
+                match c {
+                    Change::Show { pos, .. } => self.draw(Draw::Cursor { pos }, log),
+                    Change::Click { slot, pos, .. } => {
+                        self.draw(Draw::Press { pos }, log);
+                        self.draw(Draw::Ripple { slot, pos }, log);
+                    }
+                    Change::Hide { .. } => {}
+                }
             }
         }
         if !self.board.any_visible() {
@@ -179,13 +154,13 @@ impl Pointer {
             self.spawned = true;
             self.drawer = (self.spawn)();
             if self.drawer.is_none() {
-                log("ポインタを画面に描くのは Windows だけです (この OS ではログだけ)".into());
+                log("カーソルを動かすのは Windows だけです (この OS ではログだけ)".into());
             }
         }
         if let Some(tx) = &self.drawer {
             if tx.send(d).is_err() {
                 self.drawer = None;
-                log("ポインタの窓のスレッドが止まりました (以後は描きません)".into());
+                log("カーソルを動かすスレッドが止まりました (以後は動かしません)".into());
             }
         }
     }
@@ -212,33 +187,27 @@ mod tests {
     }
 
     #[test]
-    fn draws_and_logs_show_click_hide() {
+    fn moves_and_clicks_the_real_cursor() {
         let (mut p, rx) = pointer("draw");
         let mut logs = Vec::new();
         let t0 = Instant::now();
-        p.on_message("v1", r#"{"t":"move","x":0.5,"y":0.25}"#, t0, &mut |m| logs.push(m));
-        p.on_message("v1", r#"{"t":"click","x":0.75,"y":0.5}"#, t0 + Duration::from_millis(100), &mut |m| logs.push(m));
-        p.on_message("v1", r#"{"t":"hide"}"#, t0 + Duration::from_millis(200), &mut |m| logs.push(m));
-        let half = Pos { x: 0.5, y: 0.25 };
+        p.on_message("screen-share", r#"{"t":"move","x":0.5,"y":0.25}"#, t0, &mut |m| logs.push(m));
+        p.on_message("screen-share", r#"{"t":"click","x":0.75,"y":0.5}"#, t0 + Duration::from_millis(100), &mut |m| logs.push(m));
+        p.on_message("screen-share", r#"{"t":"hide"}"#, t0 + Duration::from_millis(200), &mut |m| logs.push(m));
         let click = Pos { x: 0.75, y: 0.5 };
+        // 押す前にその位置へ動かし、押して波紋。hide ではカーソルに何もしない
         assert_eq!(
             drawn(&rx),
             [
-                Draw::Show { slot: 0, pos: half },
-                Draw::Show { slot: 0, pos: click },
-                Draw::Click { slot: 0, pos: click },
-                Draw::Hide { slot: 0 }
+                Draw::Cursor { pos: Pos { x: 0.5, y: 0.25 } },
+                Draw::Cursor { pos: click },
+                Draw::Press { pos: click },
+                Draw::Ripple { slot: 0, pos: click },
             ]
         );
-        assert_eq!(
-            logs,
-            [
-                "見る人 v1: ポインタを表示 (色 1・x=0.500 y=0.250)",
-                "見る人 v1: ポインタでクリック (x=0.750 y=0.500)",
-                "見る人 v1: ポインタを消しました (見る側の hide)",
-            ]
-        );
-        // 消えたら印を外す (次の host が取れる)
+        assert_eq!(logs, ["screen-share: カーソルを動かします (x=0.500 y=0.250)", "screen-share: 左クリック (x=0.750 y=0.500)"]);
+        // 止まったら印を外す (次の host が取れる)
+        assert!(!p.is_active());
         assert!(lock::acquire(&lock_path("draw"), "t").unwrap().is_some());
     }
 
@@ -253,47 +222,42 @@ mod tests {
     }
 
     #[test]
-    fn idle_and_leaving_hide_the_pointer() {
+    fn moves_are_throttled_and_the_lock_is_released_after_idle() {
         let (mut p, rx) = pointer("idle");
         let mut logs = Vec::new();
         let t0 = Instant::now();
-        p.on_message("v1", r#"{"t":"move","x":0.1,"y":0.1}"#, t0, &mut |m| logs.push(m));
-        p.on_message("v2", r#"{"t":"move","x":0.9,"y":0.9}"#, t0 + Duration::from_secs(2), &mut |m| logs.push(m));
-        p.poll(t0 + Duration::from_secs(3), &mut |m| logs.push(m));
-        // 拡張から来たもの (ext:) は見る人の一覧に居なくても消さない
-        p.on_message(&ext_id("admin"), r#"{"t":"move","x":0.5,"y":0.5}"#, t0 + Duration::from_secs(2), &mut |m| logs.push(m));
-        p.retain(&["v1".to_string()], &mut |m| logs.push(m));
+        p.on_message("a", r#"{"t":"move","x":0.1,"y":0.1}"#, t0, &mut |m| logs.push(m));
+        p.on_message("a", r#"{"t":"move","x":0.2,"y":0.2}"#, t0 + Duration::from_millis(5), &mut |m| logs.push(m));
         assert!(p.is_active());
-        assert_eq!(p.board.slot_of("ext:admin"), Some(2));
-        let d = drawn(&rx);
-        assert_eq!(d[2], Draw::Hide { slot: 0 });
-        assert_eq!(d[4], Draw::Hide { slot: 1 });
-        assert_eq!(logs[2], "見る人 v1: ポインタを消しました (3 秒 move なし)");
-        assert_eq!(logs[3], "見る人 ext:admin: ポインタを表示 (色 3・x=0.500 y=0.500)");
-        assert_eq!(logs[4], "見る人 v2: ポインタを消しました (見る人が離れた)");
+        p.poll(t0 + Duration::from_millis(40), &mut |m| logs.push(m));
+        assert_eq!(drawn(&rx), [Draw::Cursor { pos: Pos { x: 0.1, y: 0.1 } }, Draw::Cursor { pos: Pos { x: 0.2, y: 0.2 } }]);
+        assert!(lock::acquire(&lock_path("idle"), "t").unwrap().is_none(), "動かしている間は印を持つ");
+        // 3 秒来なければ区切り: カーソルには何もせず、印を外す
+        p.poll(t0 + Duration::from_millis(3005), &mut |m| logs.push(m));
+        assert!(drawn(&rx).is_empty());
+        assert!(!p.is_active());
+        assert!(lock::acquire(&lock_path("idle"), "t").unwrap().is_some());
     }
 
     #[test]
-    fn only_one_host_draws() {
-        // 他の host が印を持っている間は描かず、伝えるのは 1 回だけ
+    fn only_one_host_moves_the_cursor() {
+        // 他の host が印を持っている間は動かさず、伝えるのは 1 回だけ
         let other = lock::acquire(&lock_path("busy"), "t").unwrap().unwrap();
         let (mut p, rx) = pointer("busy");
         let mut logs = Vec::new();
         let t0 = Instant::now();
         p.on_message("v1", r#"{"t":"move","x":0.1,"y":0.1}"#, t0, &mut |m| logs.push(m));
-        p.on_message("v1", r#"{"t":"move","x":0.2,"y":0.2}"#, t0 + Duration::from_millis(100), &mut |m| logs.push(m));
+        p.on_message("v1", r#"{"t":"click","x":0.2,"y":0.2}"#, t0 + Duration::from_millis(100), &mut |m| logs.push(m));
         assert!(drawn(&rx).is_empty());
         assert_eq!(logs.iter().filter(|l| l.contains("他の host")).count(), 1, "{logs:?}");
-        // 他の host が外したら、次の move から描く
+        // 他の host が外したら、次の move から動かす
         drop(other);
         p.on_message("v1", r#"{"t":"move","x":0.3,"y":0.3}"#, t0 + Duration::from_millis(200), &mut |m| logs.push(m));
-        assert_eq!(drawn(&rx), [Draw::Show { slot: 0, pos: Pos { x: 0.3, y: 0.3 } }]);
-        // 描いている間は印を持っている
-        assert!(lock::acquire(&lock_path("busy"), "t").unwrap().is_none());
+        assert_eq!(drawn(&rx), [Draw::Cursor { pos: Pos { x: 0.3, y: 0.3 } }]);
     }
 
     #[test]
-    fn logs_once_when_nothing_can_draw() {
+    fn logs_once_when_nothing_can_move() {
         let mut p = Pointer::with(lock_path("nodraw"), Box::new(|| None));
         let mut logs = Vec::new();
         let t0 = Instant::now();

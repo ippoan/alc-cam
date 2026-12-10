@@ -35,9 +35,9 @@
 // 停止/開始・更新確認・担当カメラの取り直しをする (拠点 PC は点呼を PWA で開いていてパネルが見えないため)。
 // 中身はパネルと同じ (状態 = status、停止/開始 = storage.local の enabled、更新確認 = checkHostUpdate)。docs/extension-messages.md
 //
-// リモートポインタ (0.5.2〜): 拠点 PC の画面共有を見ている管理者のポインタを、同じ PC の alc の画面が {type:'cam_pointer'} で
+// 画面共有のマウス (0.5.2〜。host が本物のカーソルを動かし押すのは 0.5.3〜): 拠点 PC の画面共有を見ている管理者のマウスを、同じ PC の alc の画面が {type:'cam_pointer'} で
 // 渡してくる。配信中の host があればそこへ stdin の pointer で、無ければ (カメラの無い PC・停止中) ポインタのためだけに host を
-// 起動して渡し、最後の 1 通から POINTER_IDLE_MS で切る。画面に丸を描くのは host (Windows)。docs/extension-messages.md
+// 起動して渡し、最後の 1 通から POINTER_IDLE_MS で切る。カーソルを動かし押すのは host (Windows)。docs/extension-messages.md
 //
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
 // 配信中なら動いている host へ、そうでなければ (停止・待機・担当カメラ待ち) 確認のためだけに起動し、答えが来たら切る。
@@ -567,9 +567,9 @@ async function control(action) {
   }
 }
 
-// ---- リモートポインタ -------------------------------------------------------
+// ---- 画面共有のマウス -------------------------------------------------------
 
-/** ポインタのためだけに起動した host を、最後の 1 通からこれだけ待って切る (host は 3 秒で丸を消している) */
+/** ポインタのためだけに起動した host を、最後の 1 通からこれだけ待って切る */
 const POINTER_IDLE_MS = 10_000;
 /** ポインタのためだけに起動した host の port (カメラの host が無いときだけ) */
 let pointerPort = null;
@@ -585,7 +585,7 @@ function closePointerHost() {
 /** @returns {'camera' | 'pointer-host'} どの host へ渡したか */
 function sendPointer(viewerId, pointer) {
   const msg = { type: 'pointer', viewer_id: viewerId, pointer };
-  // 配信中の host が居ればそこへ (PC の中で丸を描くのは 1 つの host だけ。host 同士の印で決まる)
+  // 配信中の host が居ればそこへ (PC の中でカーソルを動かすのは 1 つの host だけ。host 同士の印で決まる)
   const ready = [...relays.values()].find((r) => r.hostReady);
   if (ready) {
     closePointerHost();
