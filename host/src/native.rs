@@ -37,6 +37,14 @@ pub enum In {
     },
     /// GitHub の最新 Release を見て、新しければ exe を入れ替える (次の起動から新版)。config は要らない
     UpdateCheck,
+    /// リモートポインタの 1 通 (0.5.2〜)。拠点 PC の画面共有の見る側 (管理者) から、画面共有のデータチャネル →
+    /// alc の画面 → 拡張 (`cam_pointer`) と中継されて来る。中身はデータチャネル `pointer` と同じ形 (`{"t":"move","x","y"}` 等)。
+    /// `viewer_id` は送り手ごとの id (色を分ける)。config は要らない (カメラの無い PC でも拡張がこのためだけに起動する)
+    Pointer {
+        #[serde(default)]
+        viewer_id: String,
+        pointer: Value,
+    },
 }
 
 /// host → 拡張
@@ -110,6 +118,8 @@ mod tests {
         data.extend(frame(r#"{"type":"start","viewer_id":"v1"}"#));
         data.extend(frame(r#"{"type":"sdp_answer","viewer_id":"v2","sdp":"v=0"}"#));
         data.extend(frame(r#"{"type":"update_check"}"#));
+        data.extend(frame(r#"{"type":"pointer","viewer_id":"admin-1","pointer":{"t":"move","x":0.5,"y":0.25}}"#));
+        data.extend(frame(r#"{"type":"pointer","pointer":{"t":"hide"}}"#));
         data.extend(frame(r#"{"type":"nope"}"#));
         let mut r = data.as_slice();
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into() })));
@@ -118,6 +128,9 @@ mod tests {
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Start { viewer_id: "v1".into() })));
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::SdpAnswer { viewer_id: "v2".into(), sdp: "v=0".into() })));
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::UpdateCheck)));
+        let pointer = serde_json::json!({"t":"move","x":0.5,"y":0.25});
+        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Pointer { viewer_id: "admin-1".into(), pointer })));
+        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Pointer { viewer_id: String::new(), pointer: serde_json::json!({"t":"hide"}) })));
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert_eq!(read(&mut r).unwrap(), None);
     }

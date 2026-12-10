@@ -12,6 +12,7 @@
 | `{ type: 'cam_host_token', token, exp }` | `{ ok }` | 0.4.0〜 |
 | `{ type: 'cam_status' }` | `{ ok: true, status }` | 0.4.2〜 |
 | `{ type: 'cam_control', action }` | `{ ok, message, status }` | 0.4.2〜 |
+| `{ type: 'cam_pointer', viewer_id, pointer }` | `{ ok, via }` | 0.5.2〜 |
 
 0.4.1 までの拡張は `cam_status` / `cam_control` に `{ ok: false }` を返す。拡張が無い・止まっているときは
 callback で `chrome.runtime.lastError` が立つ (呼び手は「拡張が見つかりません」として扱う)。
@@ -58,3 +59,21 @@ callback で `chrome.runtime.lastError` が立つ (呼び手は「拡張が見�
 | `refetch` | 今ある鍵で担当カメラ (`/cameras/mine`) を引き直す。鍵が無ければ `ok: false`。同じカメラなら繋ぎ直さない |
 
 知らない `action` は `{ ok: false, error: 'unknown' }`。
+
+## `cam_pointer` (0.5.2〜)
+
+拠点 PC の画面共有を見ている管理者のリモートポインタ。管理者の画面 → 画面共有のデータチャネル → 拠点 PC の画面共有のアプリ →
+(鍵と同じ道: 見えない iframe と BroadcastChannel) → 同じ PC の alc の画面 → この口、と中継されて来る。
+
+```json
+{ "type": "cam_pointer", "viewer_id": "admin-1", "pointer": { "t": "move", "x": 0.5, "y": 0.25 } }
+```
+
+- `pointer` の形は host のデータチャネル `pointer` と同じ (`move` / `click` は `x`・`y` (0..1)、`hide`)。拡張は形と大きさだけ
+  確かめ (`t` は英小文字 16 字まで・`x`・`y` は数)、余分な欄は落として host へ stdin の `pointer` で渡す。中身の解釈
+  (知らない `t` を捨てる・範囲外を端に寄せる・3 秒で消す) は host。形が違えば `{ ok: false, error: 'pointer' }`
+- `viewer_id` は送り手ごとの id (英数字と `_:.-`、64 字まで。違えば `''`)。host が色を分けるのに使う
+- 返事の `via`: `camera` = 配信中の host へ渡した / `pointer-host` = 配信中の host が無い (カメラの無い PC・停止中・待機中) ので、
+  ポインタのためだけに host を起動して渡した。その host は RTSP を張らず、最後の 1 通から 10 秒で切る (丸は host が 3 秒で消している)
+- 呼び手は返事を待たずに送ってよい (move は最大 30Hz)
+- 0.5.1 までの拡張は `{ ok: false, error: 'unknown' }` を返す (何も描かない)

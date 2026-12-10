@@ -7,6 +7,9 @@
 //!   (`lock::pointer_path`、カメラの印と同じ排他ロック) を持ち、全員のポインタが消えたら外す。取れなければ
 //!   他の host が出しているので、この host は描かない (ログに 1 回だけ残す)
 //! - ポインタは画面のキャプチャに映ってよい (画面共有の見る側が自分のポインタの位置を確かめられる)
+//! - 届き方は 2 つ: カメラの見る人のデータチャネル `pointer` (id = cam-room の viewer_id) と、拡張からの `pointer`
+//!   (0.5.2〜。拠点 PC の画面共有の見る側から拡張経由。id は [`ext_id`] で前に `ext:` を付けて分ける。
+//!   カメラの見る人ではないので [`Pointer::retain`] では消さず、3 秒 move が無ければ消える)
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -18,6 +21,13 @@ use crate::lock;
 
 #[cfg(windows)]
 mod win;
+
+const EXT_PREFIX: &str = "ext:";
+
+/// 拡張から来たポインタの id (カメラの見る人の viewer_id とぶつからないように分ける)
+pub fn ext_id(viewer_id: &str) -> String {
+    format!("{EXT_PREFIX}{viewer_id}")
+}
 
 /// 描く側への命令。`slot` が色と窓の番号 (`cam_pointer::COLORS`)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,11 +104,16 @@ impl Pointer {
         self.handle(changes, log);
     }
 
-    /// `ids` (今居る見る人) に居ない人のポインタを消して枠を空ける。見る人を外す道 (stop・切断・映像の失敗) は
+    /// どれか出ている (main は出ている間、巡を短くして間引いた move と 3 秒の非表示を遅らせない)
+    pub fn is_active(&self) -> bool {
+        self.board.any_visible()
+    }
+
+    /// `ids` (今居る見る人) に居ない人のポインタを消して枠を空ける。拡張から来たもの (`ext:`) は対象外。見る人を外す道 (stop・切断・映像の失敗) は
     /// いくつもあるので、main は巡ごとにこれで揃える
     pub fn retain(&mut self, ids: &[String], log: &mut dyn FnMut(String)) {
         for viewer in self.board.viewers() {
-            if !ids.contains(&viewer) {
+            if !viewer.starts_with(EXT_PREFIX) && !ids.contains(&viewer) {
                 self.forget(&viewer, log);
             }
         }
@@ -245,11 +260,17 @@ mod tests {
         p.on_message("v1", r#"{"t":"move","x":0.1,"y":0.1}"#, t0, &mut |m| logs.push(m));
         p.on_message("v2", r#"{"t":"move","x":0.9,"y":0.9}"#, t0 + Duration::from_secs(2), &mut |m| logs.push(m));
         p.poll(t0 + Duration::from_secs(3), &mut |m| logs.push(m));
+        // 拡張から来たもの (ext:) は見る人の一覧に居なくても消さない
+        p.on_message(&ext_id("admin"), r#"{"t":"move","x":0.5,"y":0.5}"#, t0 + Duration::from_secs(2), &mut |m| logs.push(m));
         p.retain(&["v1".to_string()], &mut |m| logs.push(m));
+        assert!(p.is_active());
+        assert_eq!(p.board.slot_of("ext:admin"), Some(2));
         let d = drawn(&rx);
-        assert_eq!(&d[2..], [Draw::Hide { slot: 0 }, Draw::Hide { slot: 1 }]);
+        assert_eq!(d[2], Draw::Hide { slot: 0 });
+        assert_eq!(d[4], Draw::Hide { slot: 1 });
         assert_eq!(logs[2], "見る人 v1: ポインタを消しました (3 秒 move なし)");
-        assert_eq!(logs[3], "見る人 v2: ポインタを消しました (見る人が離れた)");
+        assert_eq!(logs[3], "見る人 ext:admin: ポインタを表示 (色 3・x=0.500 y=0.500)");
+        assert_eq!(logs[4], "見る人 v2: ポインタを消しました (見る人が離れた)");
     }
 
     #[test]
