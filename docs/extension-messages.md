@@ -83,7 +83,8 @@ callback で `chrome.runtime.lastError` が立つ (呼び手は「拡張が見�
 
 この PC の host の設定 (`idis.json`) の IDIS の NVR から、録画の一覧を読み、指定したカメラと時間帯を MP4 にして**この PC に保存する**
 (alc の画面の「録画データの取り出し」)。中身はパネルの「IDIS 録画の取り出し」と同じ (`extension/lib/idis.js` の `idisRequest`)。
-NVR の接続先とパスワードは host の設定にだけあり、ここでは受け渡ししない。形は `docs/host-protocol.md` の「IDIS の NVR の録画」。
+NVR の接続先とパスワードは、拡張が担当カメラのうち NVR のチャンネル (RTSP の path が `trackID=N`) の RTSP の設定から作って host に渡す
+(0.5.10〜。無ければ host の `idis.json`)。この口では受け渡ししない (PWA は持たない)。形は `docs/host-protocol.md` の「IDIS の NVR の録画」。
 
 | `action` | ほかの欄 | 返事 |
 |---|---|---|

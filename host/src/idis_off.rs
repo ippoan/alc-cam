@@ -3,7 +3,7 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use crate::native::Out;
+use crate::native::{IdisNvr, Out};
 
 const UNSUPPORTED: &str = "この PC の host (Windows 7 向け) では IDIS の録画の取り出しは使えません";
 
@@ -26,7 +26,7 @@ impl Idis {
         Idis { tx, rx }
     }
 
-    pub fn send(&self, job: Job) {
+    pub fn send(&self, job: Job, _nvr: Option<IdisNvr>, _names: Vec<String>) {
         let (Job::List { id } | Job::ListDay { id, .. } | Job::Fetch { id, .. }) = job;
         let _ = self.tx.send(Out::IdisError { id, message: UNSUPPORTED.into() });
     }

@@ -179,10 +179,11 @@ wrangler 4.58 では手元の dev から VPC に繋がらない (preview セッ�
 
 拠点の PC のサイドパネルの「IDIS 録画の取り出し」で、録画のある日 → 時間 × カメラの表 → カメラと時間帯を選んで取り出すと、
 host が NVR から H.264 を受けて MP4 (再エンコードなし) にし、その PC に保存する (既定は `%USERPROFILE%\Videos\IDIS`)。
-NVR の接続先とパスワード (SHA-256) は host の `idis.json` にだけ置き、拡張・alc-app・DB には持たない。
-Windows 7 向けの 32 ビット host には入れない。形と中身は [docs/host-protocol.md](docs/host-protocol.md) の「IDIS の NVR の録画」。
+NVR の接続先とパスワードは、録画の画面で登録した NVR のチャンネル (カメラの IP = NVR の IP、RTSP の path = `trackID=N`) の
+RTSP の設定をそのまま使う (0.5.10〜。DirectIP は RTSP と同じアカウント)。担当カメラにそのチャンネルがある PC なら、設定なしで使える。
+点呼の画面 (alc-app) の「録画データの取り出し」タブからも同じことができる。Windows 7 向けの 32 ビット host には入れない。形と中身は [docs/host-protocol.md](docs/host-protocol.md) の「IDIS の NVR の録画」。
 
-PC ごとに 1 回、コマンドプロンプトで設定する (パスワードは画面に残さないよう `set` で入れてから):
+担当カメラに NVR のチャンネルが無い PC で使うときだけ、コマンドプロンプトで設定する (`idis.json`。パスワードは SHA-256 で持つ):
 
 ```bat
 set IDIS_PASSWORD=<NVR のパスワード>

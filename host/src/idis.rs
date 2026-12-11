@@ -1,7 +1,8 @@
 //! IDIS の NVR から録画を取り出す (0.5.8〜)。プロトコルは `cam_idis`、ここは設定・TCP・ファイル・スレッド。
 //!
-//! 接続先・ユーザー名・パスワード (SHA-256) は host の設定ファイル `idis.json` (exe の隣 = `%LOCALAPPDATA%\alc-cam\`) に置き、
-//! 拡張には渡さない。拡張から来るのは「どのカメラのいつ」だけで、返すのは一覧・途中経過・保存したファイルのパス
+//! 接続先・ユーザー名・パスワードは、拡張が要求に付ける `nvr` (0.5.10〜。担当カメラのうち NVR のチャンネル (RTSP の path が
+//! `trackID=N`) の host・ユーザー名・パスワード。DirectIP は RTSP と同じアカウント) を使い、無ければ host の設定ファイル
+//! `idis.json` (exe の隣 = `%LOCALAPPDATA%\alc-cam\`。パスワードは SHA-256) を使う。拡張から来るのは「どのカメラのいつ」だけで、返すのは一覧・途中経過・保存したファイルのパス
 //! (映像の中身は native messaging の 1 通 1MB の上限があるので送らない)。
 //!
 //! ```json
@@ -31,7 +32,7 @@ use cam_idis::proto;
 use cam_idis::session::{self, Session};
 use serde::{Deserialize, Serialize};
 
-use crate::native::{IdisDay, Out};
+use crate::native::{IdisDay, IdisNvr, Out};
 
 const CONFIG_FILE: &str = "idis.json";
 const DEFAULT_PORT: u16 = 8016;
@@ -59,7 +60,7 @@ pub struct Config {
 impl Config {
     /// `host` に既定の port を足す (IPv6 は `[..]:port` で書いてもらう)
     fn addr(&self) -> String {
-        if self.nvr.contains(':') {
+        if self.nvr.contains(':') && !self.nvr.ends_with(']') {
             self.nvr.clone()
         } else {
             format!("{}:{DEFAULT_PORT}", self.nvr)
@@ -87,6 +88,37 @@ impl Config {
 fn config_path() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("host の場所が分かりません: {e}"))?;
     Ok(exe.with_file_name(CONFIG_FILE))
+}
+
+/// 拡張が渡した接続先 (あれば) を設定に重ねる。出力先は idis.json のものを使う。
+/// `names` (担当カメラの名前) があれば表示名はそれ
+fn resolve(nvr: Option<IdisNvr>, names: Vec<String>) -> Result<Config, String> {
+    let mut c = match nvr {
+        Some(n) => {
+            if n.host.trim().is_empty() || n.password.is_empty() {
+                return Err("録画機の接続先かパスワードがありません (担当カメラの設定を確かめてください)".into());
+            }
+            let file = load_config().ok();
+            Config {
+                nvr: match n.port {
+                    Some(p) => format!("{}:{p}", n.host.trim()),
+                    None if n.host.contains(':') && !n.host.starts_with('[') => format!("[{}]", n.host.trim()),
+                    None => n.host.trim().to_string(),
+                },
+                user: if n.user.is_empty() { default_user() } else { n.user },
+                password_sha256: session::password_hash(&n.password),
+                out_dir: file.as_ref().and_then(|f| f.out_dir.clone()),
+                cameras: file.map(|f| f.cameras).unwrap_or_default(),
+            }
+        }
+        None => load_config().map_err(|e| {
+            format!("この PC の担当カメラに録画機 (IDIS) のチャンネルがありません。{e}")
+        })?,
+    };
+    if names.iter().any(|n| !n.trim().is_empty()) {
+        c.cameras = names;
+    }
+    Ok(c)
 }
 
 /// 設定ファイル + 環境変数 (IDIS_NVR / IDIS_USER / IDIS_PASSWORD が優先)
@@ -177,7 +209,7 @@ impl Job {
 
 /// 1 本のスレッドで 1 件ずつ (NVR への接続は同時に 1 本)。結果は `rx` へ
 pub struct Idis {
-    tx: Sender<Job>,
+    tx: Sender<(Job, Option<IdisNvr>, Vec<String>)>,
     pub rx: Receiver<Out>,
     cancelled: Arc<Mutex<HashSet<String>>>,
     /// 受けたがまだ終わっていない件数
@@ -186,19 +218,23 @@ pub struct Idis {
 
 impl Idis {
     pub fn start() -> Idis {
-        let (tx, jobs) = mpsc::channel::<Job>();
+        let (tx, jobs) = mpsc::channel::<(Job, Option<IdisNvr>, Vec<String>)>();
         let (out_tx, rx) = mpsc::channel::<Out>();
         let cancelled = Arc::new(Mutex::new(HashSet::new()));
         let pending = Arc::new(AtomicUsize::new(0));
         let (c2, p2) = (cancelled.clone(), pending.clone());
         thread::spawn(move || {
-            for job in jobs {
+            for (job, nvr, names) in jobs {
                 let id = job.id().to_string();
                 let is_cancelled = || c2.lock().map(|s| s.contains(&id)).unwrap_or(false);
                 let emit = |m: Out| {
                     let _ = out_tx.send(m);
                 };
-                let res = if is_cancelled() { Err(fetch::CANCELLED.to_string()) } else { run(job, &emit, &is_cancelled) };
+                let res = if is_cancelled() {
+                    Err(fetch::CANCELLED.to_string())
+                } else {
+                    resolve(nvr, names).and_then(|c| run(&c, job, &emit, &is_cancelled))
+                };
                 if let Err(message) = res {
                     emit(Out::IdisError { id: id.clone(), message });
                 }
@@ -211,9 +247,9 @@ impl Idis {
         Idis { tx, rx, cancelled, pending }
     }
 
-    pub fn send(&self, job: Job) {
+    pub fn send(&self, job: Job, nvr: Option<IdisNvr>, names: Vec<String>) {
         self.pending.fetch_add(1, Ordering::Relaxed);
-        if self.tx.send(job).is_err() {
+        if self.tx.send((job, nvr, names)).is_err() {
             self.pending.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -233,25 +269,24 @@ impl Idis {
 }
 
 /// 1 件を通す。`emit` は途中経過と結果、Err は `idis_error` になる
-fn run(job: Job, emit: &dyn Fn(Out), cancelled: &dyn Fn() -> bool) -> Result<(), String> {
-    let c = load_config()?;
+fn run(c: &Config, job: Job, emit: &dyn Fn(Out), cancelled: &dyn Fn() -> bool) -> Result<(), String> {
     match job {
         Job::List { id } => {
-            let mut s = connect(&c)?;
+            let mut s = connect(c)?;
             let days = fetch::list_days(&mut s)?;
             let days = days.into_iter().map(|d| IdisDay { date: date_str(d.day), cams: d.cams }).collect();
             emit(Out::IdisDays { id, cameras: c.camera_labels(), days });
         }
         Job::ListDay { id, date } => {
             let day = proto::parse_date(&date).ok_or("日付は YYYY-MM-DD で指定してください")?;
-            let mut s = connect(&c)?;
+            let mut s = connect(c)?;
             let hours = fetch::list_day(&mut s, day)?.unwrap_or_default();
             emit(Out::IdisHours { id, date: date_str(day), cameras: c.camera_labels(), hours });
         }
         Job::Fetch { id, cam, from, to } => {
             let f = proto::parse_time(&from).ok_or("開始は YYYY-MM-DD HH:MM:SS で指定してください")?;
             let t = proto::parse_time(&to).ok_or("終了は YYYY-MM-DD HH:MM:SS で指定してください")?;
-            let (path, sum) = fetch_to_file(&c, cam, f, t, &mut |p| {
+            let (path, sum) = fetch_to_file(c, cam, f, t, &mut |p| {
                 emit(Out::IdisProgress { id: id.clone(), time: proto::fmt_time(p.time), frames: p.frames, bytes: p.bytes });
                 !cancelled()
             })?;
@@ -422,6 +457,27 @@ mod tests {
         assert_eq!(l[1], "CH2");
         let c = Config { nvr: "nvr.local:9000".into(), ..c };
         assert_eq!(c.addr(), "nvr.local:9000");
+    }
+
+    #[test]
+    fn nvr_from_extension_overrides_file() {
+        let n = IdisNvr { host: "192.0.2.10".into(), port: None, user: String::new(), password: "pw".into() };
+        let c = resolve(Some(n), vec!["構内１".into(), String::new()]).unwrap();
+        assert_eq!(c.addr(), "192.0.2.10:8016");
+        assert_eq!(c.user, "admin");
+        assert_eq!(c.password_sha256, session::password_hash("pw"));
+        assert_eq!(c.camera_labels()[0], "CH1 構内１");
+        assert_eq!(c.camera_labels()[1], "CH2");
+
+        let n = IdisNvr { host: "nvr.local".into(), port: Some(9000), user: "op".into(), password: "pw".into() };
+        let c = resolve(Some(n), vec![]).unwrap();
+        assert_eq!((c.addr().as_str(), c.user.as_str()), ("nvr.local:9000", "op"));
+
+        let n = IdisNvr { host: "fd00::1".into(), port: None, user: "op".into(), password: "pw".into() };
+        assert_eq!(resolve(Some(n), vec![]).unwrap().addr(), "[fd00::1]:8016");
+
+        let n = IdisNvr { host: "nvr.local".into(), port: None, user: "op".into(), password: String::new() };
+        assert!(resolve(Some(n), vec![]).unwrap_err().contains("パスワード"));
     }
 
     #[test]

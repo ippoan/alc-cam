@@ -1,8 +1,9 @@
 // IDIS の NVR の録画の一覧と取り出し (0.5.8〜)。background (service worker) が使う。
 //
 // host をこのためだけに起動し (connectNative。カメラの host とは別のプロセス。config は送らない)、
-// idis_list / idis_list_day / idis_fetch / idis_cancel を送る。NVR の接続先・ユーザー名・パスワードは host の
-// idis.json にあり、この拡張は持たない。映像は host がその PC に MP4 で保存し、ここへはパスと途中経過だけが来る
+// idis_list / idis_list_day / idis_fetch / idis_cancel を送る。NVR の接続先・ユーザー名・パスワードは、担当カメラのうち
+// NVR のチャンネル (RTSP の path が trackID=N) の RTSP の設定から作って要求に付ける (0.5.10〜。DirectIP は RTSP と同じアカウント。
+// nvrFromCameras)。担当に NVR のチャンネルが無ければ付けず、host は自分の idis.json を使う。映像は host がその PC に MP4 で保存し、ここへはパスと途中経過だけが来る
 // (native messaging の 1 通 1MB の上限)。形は docs/host-protocol.md の「IDIS の NVR の録画」。
 //
 // パネルとのやり取り: パネル → chrome.runtime.sendMessage({type:'idis', action, ...}) → idisRequest() の答え。
@@ -10,6 +11,7 @@
 // (パネルを閉じても取り出しは続く。port が開いている間は service worker も止まらない)。
 
 import { HOST_NAME } from './host.js';
+import { PASSWORDS_KEY } from './settings.js';
 
 export const IDIS_KEY = 'idis';
 /** 一覧の答えを待つ上限 (NVR に繋がらないときは host が 5 秒で諦めるが、念のため) */
@@ -24,6 +26,45 @@ let seq = 0;
 const waiting = new Map();
 /** 取り出し 1 件 ({id, cam, from, to, state: running|done|error, ...})。同時に 1 件だけ */
 let job = null;
+
+/** RTSP の path → NVR のチャンネル番号 (trackID=N。1 始まり)。NVR のチャンネルでなければ 0 */
+export function trackId(path) {
+  const m = /(?:^|[/?&])trackID=(\d{1,2})(?:$|[&/])/i.exec(String(path ?? ''));
+  return m ? Number(m[1]) : 0;
+}
+
+/**
+ * 担当カメラ (storage.local の cameras) とパスワード (storage.session) から、NVR の接続先と CH ごとの名前を作る。
+ * NVR のチャンネル (trackID=N) が最も多い host を選ぶ。無い・パスワード待ちなら null
+ * @returns {{nvr: {host: string, user: string, password: string}, names: string[]} | null}
+ */
+export function nvrFromCameras(cameras, passwords) {
+  const byHost = new Map();
+  for (const c of cameras ?? []) {
+    const n = trackId(c?.rtsp?.path);
+    if (!n || !c.rtsp.host) continue;
+    const list = byHost.get(c.rtsp.host) ?? [];
+    list.push({ n, cam: c });
+    byHost.set(c.rtsp.host, list);
+  }
+  const [host, list] = [...byHost].sort((a, b) => b[1].length - a[1].length)[0] ?? [];
+  const withPassword = list?.find(({ cam }) => passwords?.[cam.id]);
+  if (!withPassword) return null;
+  const names = [];
+  for (const { n, cam } of list) if (n <= 8) names[n - 1] = String(cam.name ?? '');
+  return {
+    nvr: { host, user: withPassword.cam.rtsp.username ?? '', password: passwords[withPassword.cam.id] },
+    names: Array.from({ length: 8 }, (_, i) => names[i] ?? ''),
+  };
+}
+
+/** 今の担当カメラから NVR の接続先を (あれば) 要求に付ける */
+async function withNvr(msg) {
+  const { cameras } = await chrome.storage.local.get('cameras');
+  const passwords = (await chrome.storage.session.get(PASSWORDS_KEY))[PASSWORDS_KEY];
+  const found = nvrFromCameras(cameras, passwords);
+  return found ? { ...msg, ...found } : msg;
+}
 
 function nextId(kind) {
   seq += 1;
@@ -91,7 +132,8 @@ function ensurePort() {
 }
 
 /** 一覧の要求を送って答え (idis_days / idis_hours / idis_error) を待つ */
-function ask(msg) {
+async function ask(plain) {
+  const msg = await withNvr(plain);
   const id = nextId(msg.type);
   return new Promise((resolve) => {
     const timer = setTimeout(() => done({ type: 'idis_error', id, message: '答えが来ません (host か NVR が応答しない)' }), REPLY_TIMEOUT_MS);
@@ -147,7 +189,7 @@ export async function idisRequest(msg) {
       job = null;
       await setJob({ id, cam, from: msg.from, to: msg.to, state: 'running', frames: 0, bytes: 0 });
       clearTimeout(idleTimer);
-      ensurePort().postMessage({ type: 'idis_fetch', id, cam, from: msg.from, to: msg.to });
+      ensurePort().postMessage(await withNvr({ type: 'idis_fetch', id, cam, from: msg.from, to: msg.to }));
       return { ok: true, id };
     }
     case 'cancel':
