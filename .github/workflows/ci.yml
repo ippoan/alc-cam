@@ -115,7 +115,7 @@ jobs:
           $env:RUSTFLAGS = '-C target-feature=+crt-static'
           # 調べもの: 何が作り直しの理由か (一時的。わかったら外す)
           $env:CARGO_LOG = 'cargo::core::compiler::fingerprint=info'
-          cargo "+$env:NIGHTLY" build --profile $env:PROFILE -p alc-cam-host -Z build-std --target i686-win7-windows-msvc 2>&1 | Select-String -Pattern 'dirty|stale|Compiling (core|std|compiler_builtins|alloc) ' | Select-Object -First 40 | Out-String | Write-Host
+          cargo "+$env:NIGHTLY" build --profile $env:PROFILE -p alc-cam-host -Z build-std --target i686-win7-windows-msvc 2>&1 | Select-String -Pattern 'fingerprint|dirty|stale' | Select-Object -First 30 | Out-String | Write-Host
           $env:CARGO_LOG = ''
           cargo "+$env:NIGHTLY" build --profile $env:PROFILE -p alc-cam-host -Z build-std --target i686-win7-windows-msvc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
