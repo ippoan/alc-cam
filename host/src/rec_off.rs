@@ -25,4 +25,8 @@ impl Rec {
     pub fn poll(&mut self) -> Vec<RecOut> {
         Vec::new()
     }
+    pub fn sending(&self) -> Vec<String> {
+        Vec::new()
+    }
+    pub fn pump(&mut self, _viewer_id: &str, _send: &mut dyn FnMut(bool, &[u8]) -> bool) {}
 }

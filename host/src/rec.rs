@@ -7,9 +7,16 @@
 //! 再生はその見る人の映像だけを NVR のフレームに切り替える (`hub::Hub::set_rec`。他の見る人はライブのまま)。
 //! フレームは NVR のミリ秒カウンタどおりの速さ (等倍) で流す。録画の途切れは `cam_idis::fetch::Reader` が飛ばす。
 //! 見る人ごとに NVR への接続を 1 本持ち、ライブに戻す・離れる・終わりまで来たら閉じる。
+//!
+//! 取り出し (0.5.12〜): `download` で指定の時間帯を MP4 にし (一時フォルダ。`cam_idis::fetch::fetch`)、できたら
+//! 同じデータチャネルにバイナリで少しずつ流す (見る側が組み立てて保存する)。SCTP の空きがある分だけ送り、
+//! 受け取れなかった塊は次の巡に送り直す ([`Rec::pump`])。見る人ごとに 1 本。離れる・取り消すと一時ファイルを消す。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fs::{self, File};
+use std::io::{BufWriter, Read};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -30,6 +37,14 @@ const PLAY_SPAN_SECS: i64 = 6 * 3600;
 const DEFAULT_FRAME_MS: u32 = 200;
 /// 再生の位置を見る側へ知らせる間隔
 const POS_EVERY: Duration = Duration::from_secs(1);
+/// 一時ファイルの通し番号 (プロセスの中で重ならないように)
+static DL_SEQ: AtomicU64 = AtomicU64::new(0);
+/// 取り出しで 1 回に頼める長さの上限
+const MAX_DOWNLOAD_SECS: i64 = 2 * 3600;
+/// データチャネルへ 1 通で送る大きさ (SCTP の 1 通の上限より十分小さく)
+const CHUNK: usize = 16 * 1024;
+/// 1 巡で送る上限 (映像・音の巡を止めない)
+const PUMP_PER_STEP: usize = 512 * 1024;
 
 /// main へ返すもの
 #[derive(Debug)]
@@ -93,6 +108,8 @@ enum Cmd {
     Day(u32),
     Play(u32),
     Live,
+    Download(u32, u32),
+    DownloadCancel,
 }
 
 fn parse(text: &str) -> Option<Result<Cmd, String>> {
@@ -106,14 +123,54 @@ fn parse(text: &str) -> Option<Result<Cmd, String>> {
         "day" => proto::parse_date(s("date")).map(Cmd::Day).ok_or_else(|| "日付は YYYY-MM-DD".to_string()),
         "play" => proto::parse_time(s("from")).map(Cmd::Play).ok_or_else(|| "時刻は YYYY-MM-DDTHH:MM[:SS]".to_string()),
         "live" => Ok(Cmd::Live),
+        "download" => match (proto::parse_time(s("from")), proto::parse_time(s("to"))) {
+            (Some(f), Some(t)) if t > f && proto::to_secs(t) - proto::to_secs(f) <= MAX_DOWNLOAD_SECS => Ok(Cmd::Download(f, t)),
+            (Some(f), Some(t)) if t > f => Err(format!("取り出せるのは 1 回 {} 時間までです", MAX_DOWNLOAD_SECS / 3600)),
+            (Some(_), Some(_)) => Err("終わりは始まりより後にしてください".into()),
+            _ => Err("時刻は YYYY-MM-DDTHH:MM[:SS]".into()),
+        },
+        "download_cancel" => Ok(Cmd::DownloadCancel),
         other => Err(format!("知らない action: {other}")),
     })
+}
+
+/// 取り出し 1 本 (MP4 を作る → 見る側へ流す)
+struct Dl {
+    stop: Arc<AtomicBool>,
+    rx: Receiver<DlEv>,
+    tmp: PathBuf,
+    /// 流している途中 (作り終えた後)
+    sending: Option<Sending>,
+}
+
+struct Sending {
+    file: File,
+    /// まだ受け取られていない 1 通 (テキストかバイナリ)。None なら次を読む
+    pending: Option<(bool, Vec<u8>)>,
+    /// 流し始めの見出しを送った
+    header: Option<String>,
+    done: bool,
+}
+
+impl Drop for Dl {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.sending = None;
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
+enum DlEv {
+    Progress(fetch::Progress),
+    Ready(fetch::Summary, u64),
+    Failed(String),
 }
 
 pub struct Rec {
     config: Config,
     cam: u32,
     plays: HashMap<String, Play>,
+    downloads: HashMap<String, Dl>,
     /// 一覧の答え (別スレッド) → main
     tx: Sender<RecOut>,
     rx: Receiver<RecOut>,
@@ -124,7 +181,7 @@ impl Rec {
     pub fn new(rtsp_url: &str) -> Option<Rec> {
         let (config, cam) = target(rtsp_url)?;
         let (tx, rx) = mpsc::channel();
-        Some(Rec { config, cam, plays: HashMap::new(), tx, rx })
+        Some(Rec { config, cam, plays: HashMap::new(), downloads: HashMap::new(), tx, rx })
     }
 
     /// データチャネルが開いたとき・`hello` で送る。見る側はこれを見て「録画を見る」を出す
@@ -158,6 +215,22 @@ impl Rec {
                 self.reply(viewer_id, json!({ "type": "rec", "event": "state", "state": "live" }));
                 Some(false)
             }
+            Cmd::Download(from, to) => {
+                let n = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = std::env::temp_dir().join(format!("alc-cam-rec-{}-{n}.mp4.part", std::process::id()));
+                let dl = start_download(self.config.clone(), self.cam, from, to, tmp);
+                // 前の取り出しは止める (一時ファイルも消える)
+                self.downloads.insert(viewer_id.to_string(), dl);
+                let (from, to) = (proto::fmt_time(from), proto::fmt_time(to));
+                self.reply(viewer_id, json!({ "type": "rec", "event": "dl", "state": "fetching", "from": from, "to": to, "frames": 0, "bytes": 0 }));
+                None
+            }
+            Cmd::DownloadCancel => {
+                if self.downloads.remove(viewer_id).is_some() {
+                    self.reply(viewer_id, json!({ "type": "rec", "event": "dl", "state": "error", "message": fetch::CANCELLED }));
+                }
+                None
+            }
         })
     }
 
@@ -168,9 +241,56 @@ impl Rec {
         self.reply(viewer_id, json!({ "type": "rec", "event": "state", "state": "live", "message": message }));
     }
 
-    /// 居なくなった見る人の再生を止める
+    /// 居なくなった見る人の再生・取り出しを止める
     pub fn retain(&mut self, alive: impl Fn(&str) -> bool) {
         self.plays.retain(|id, _| alive(id));
+        self.downloads.retain(|id, _| alive(id));
+    }
+
+    /// MP4 を流している見る人
+    pub fn sending(&self) -> Vec<String> {
+        self.downloads.iter().filter(|(_, d)| d.sending.is_some()).map(|(id, _)| id.clone()).collect()
+    }
+
+    /// 見る人 `viewer_id` へ取り出した MP4 の続きを流す。`send(binary, bytes)` が false (SCTP に空きが無い) なら
+    /// その 1 通を持ち越して次の巡に送り直す。見出し (テキスト) → 中身 (バイナリ) → 終わり (テキスト) の順
+    pub fn pump(&mut self, viewer_id: &str, send: &mut dyn FnMut(bool, &[u8]) -> bool) {
+        let Some(s) = self.downloads.get_mut(viewer_id).and_then(|d| d.sending.as_mut()) else { return };
+        let mut sent = 0;
+        while sent < PUMP_PER_STEP {
+            if s.pending.is_none() {
+                s.pending = if let Some(h) = s.header.take() {
+                    Some((false, h.into_bytes()))
+                } else {
+                    let mut buf = vec![0u8; CHUNK];
+                    match s.file.read(&mut buf) {
+                        Ok(0) => {
+                            s.done = true;
+                            Some((false, json!({ "type": "rec", "event": "dl", "state": "done" }).to_string().into_bytes()))
+                        }
+                        Ok(n) => {
+                            buf.truncate(n);
+                            Some((true, buf))
+                        }
+                        Err(e) => {
+                            s.done = true;
+                            let message = format!("読めません: {e}");
+                            Some((false, json!({ "type": "rec", "event": "dl", "state": "error", "message": message }).to_string().into_bytes()))
+                        }
+                    }
+                };
+            }
+            let Some((binary, data)) = &s.pending else { break };
+            if !send(*binary, data) {
+                return;
+            }
+            sent += data.len();
+            s.pending = None;
+            if s.done {
+                self.downloads.remove(viewer_id);
+                return;
+            }
+        }
     }
 
     pub fn poll(&mut self) -> Vec<RecOut> {
@@ -198,6 +318,38 @@ impl Rec {
             self.plays.remove(&id);
             out.push(RecOut::Live { viewer_id: id });
         }
+        let mut failed = Vec::new();
+        for (id, d) in &mut self.downloads {
+            while let Ok(ev) = d.rx.try_recv() {
+                match ev {
+                    DlEv::Progress(p) => {
+                        let (time, frames, bytes) = (proto::fmt_time(p.time), p.frames, p.bytes);
+                        out.push(text(id, json!({ "type": "rec", "event": "dl", "state": "fetching", "time": time, "frames": frames, "bytes": bytes })));
+                    }
+                    DlEv::Ready(sum, size) => match File::open(&d.tmp) {
+                        Ok(file) => {
+                            let name = format!("CH{}_{}_{}.mp4", self.cam + 1, compact(sum.first), compact(sum.last));
+                            let header = json!({
+                                "type": "rec", "event": "dl", "state": "sending", "name": name, "size": size,
+                                "first": proto::fmt_time(sum.first), "last": proto::fmt_time(sum.last), "frames": sum.frames, "gaps": sum.gaps,
+                            });
+                            d.sending = Some(Sending { file, pending: None, header: Some(header.to_string()), done: false });
+                        }
+                        Err(e) => {
+                            out.push(text(id, json!({ "type": "rec", "event": "dl", "state": "error", "message": format!("読めません: {e}") })));
+                            failed.push(id.clone());
+                        }
+                    },
+                    DlEv::Failed(message) => {
+                        out.push(text(id, json!({ "type": "rec", "event": "dl", "state": "error", "message": message })));
+                        failed.push(id.clone());
+                    }
+                }
+            }
+        }
+        for id in failed {
+            self.downloads.remove(&id);
+        }
         out
     }
 
@@ -221,7 +373,7 @@ impl Rec {
                     let hours: Vec<bool> = (0..24).map(|h| hours.get(h).is_some_and(|c| c.contains(&cam))).collect();
                     Ok(json!({ "type": "rec", "event": "day", "date": date(day), "hours": hours }))
                 }
-                Cmd::Play(_) | Cmd::Live => unreachable!("一覧だけ"),
+                _ => unreachable!("一覧だけ"),
             });
             let v = res.unwrap_or_else(|message| json!({ "type": "rec", "event": "error", "message": message }));
             let _ = tx.send(text(&id, v));
@@ -235,6 +387,41 @@ fn text(viewer_id: &str, v: Value) -> RecOut {
 
 fn date(v: u32) -> String {
     proto::fmt_time(v)[..10].to_string()
+}
+
+/// `20261211-080000`
+fn compact(v: u32) -> String {
+    proto::fmt_time(v).replace(['-', ':'], "").replace(' ', "-")
+}
+
+/// 取り出しのスレッド: NVR から MP4 を一時ファイルに作る
+fn start_download(config: Config, cam: u32, from: u32, to: u32, tmp: PathBuf) -> Dl {
+    let (tx, rx) = mpsc::channel::<DlEv>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let path = tmp.clone();
+    thread::spawn(move || {
+        let res = (|| {
+            let mut s = idis::connect(&config)?;
+            let file = File::create(&path).map_err(|e| format!("一時ファイルを作れません: {e}"))?;
+            let (sum, w) = fetch::fetch(&mut s, cam, from, to, BufWriter::new(file), &mut |p| {
+                let _ = tx.send(DlEv::Progress(p.clone()));
+                !flag.load(Ordering::Relaxed)
+            })?;
+            drop(w);
+            let size = fs::metadata(&path).map_err(|e| e.to_string())?.len();
+            Ok::<_, String>((sum, size))
+        })();
+        if flag.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        let _ = tx.send(match res {
+            Ok((sum, size)) => DlEv::Ready(sum, size),
+            Err(e) => DlEv::Failed(e),
+        });
+    });
+    Dl { stop, rx, tmp, sending: None }
 }
 
 /// 再生のスレッド: NVR から読み、ミリ秒カウンタどおりの速さで送る。止められる・見る側が居なくなったら閉じる
@@ -317,6 +504,15 @@ mod tests {
         assert_eq!(parse(r#"{"type":"rec","action":"live"}"#), Some(Ok(Cmd::Live)));
         assert!(matches!(parse(r#"{"type":"rec","action":"play","from":"x"}"#), Some(Err(_))));
         assert!(matches!(parse(r#"{"type":"rec","action":"nope"}"#), Some(Err(_))));
+        let f = proto::pack_time(2026, 12, 10, 12, 0, 0);
+        assert_eq!(
+            parse(r#"{"type":"rec","action":"download","from":"2026-12-10T12:00","to":"2026-12-10T12:05"}"#),
+            Some(Ok(Cmd::Download(f, proto::add_secs(f, 300))))
+        );
+        assert!(matches!(parse(r#"{"type":"rec","action":"download","from":"2026-12-10T12:00","to":"2026-12-10T15:00"}"#), Some(Err(e)) if e.contains("2 時間")));
+        assert!(matches!(parse(r#"{"type":"rec","action":"download","from":"2026-12-10T12:00","to":"2026-12-10T11:00"}"#), Some(Err(_))));
+        assert!(matches!(parse(r#"{"type":"rec","action":"download","from":"x","to":"y"}"#), Some(Err(_))));
+        assert_eq!(parse(r#"{"type":"rec","action":"download_cancel"}"#), Some(Ok(Cmd::DownloadCancel)));
         assert_eq!(parse(r#"{"type":"ptz","action":"days"}"#), None);
         assert_eq!(parse("x"), None);
     }
@@ -406,5 +602,78 @@ mod tests {
         // 途切れは 200ms に詰めて流す (位置は 1 秒ごとに間引くので 14:00 台のどれか)
         assert!(texts.iter().any(|v| v["event"] == "pos" && v["time"].as_str().is_some_and(|t| t.starts_with("2026-12-10 14:00"))), "{texts:?}");
         assert_eq!(texts.last().unwrap()["state"], "live");
+    }
+
+    #[test]
+    fn downloads_mp4_over_the_channel_with_backpressure() {
+        let mut r = Rec::new("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap();
+        r.config.nvr = format!("127.0.0.1:{}", fake_nvr());
+        assert_eq!(r.on_text("v1", r#"{"type":"rec","action":"download","from":"2026-12-10T12:00","to":"2026-12-10T14:00"}"#), Some(None));
+        // 作り終わるまで待つ (fetching の途中経過のあと sending に入る)
+        let t0 = Instant::now();
+        let mut texts: Vec<Value> = Vec::new();
+        while r.sending().is_empty() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{texts:?}");
+            for o in r.poll() {
+                if let RecOut::Text { text, .. } = o {
+                    texts.push(serde_json::from_str(&text).unwrap());
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(texts[0]["state"], "fetching");
+        assert_eq!(r.sending(), ["v1"]);
+
+        // 1 通目は受け取られない (空きなし) → 持ち越して次の巡に同じものを送る
+        let mut msgs: Vec<(bool, Vec<u8>)> = Vec::new();
+        let mut refuse = true;
+        r.pump("v1", &mut |b, d| {
+            if refuse {
+                refuse = false;
+                return false;
+            }
+            msgs.push((b, d.to_vec()));
+            true
+        });
+        assert!(msgs.is_empty());
+        while !r.sending().is_empty() {
+            r.pump("v1", &mut |b, d| {
+                msgs.push((b, d.to_vec()));
+                true
+            });
+        }
+        let header: Value = serde_json::from_slice(&msgs[0].1).unwrap();
+        assert!(!msgs[0].0);
+        assert_eq!(header["state"], "sending");
+        // 2 時間ちょうどまで頼める。13 時は飛ばし、14:00:00 の 1 枚まで
+        assert_eq!(header["name"], "CH1_20261210-120000_20261210-140000.mp4");
+        assert_eq!(header["frames"], 16);
+        let body: Vec<u8> = msgs[1..msgs.len() - 1].iter().inspect(|(b, _)| assert!(*b)).flat_map(|(_, d)| d.clone()).collect();
+        assert_eq!(body.len() as u64, header["size"].as_u64().unwrap());
+        assert_eq!(&body[4..8], b"ftyp");
+        let last: Value = serde_json::from_slice(&msgs.last().unwrap().1).unwrap();
+        assert_eq!(last["state"], "done");
+        assert!(r.downloads.is_empty(), "流し終えたら一時ファイルごと畳む");
+    }
+
+    #[test]
+    fn cancel_and_leaving_remove_the_download() {
+        let mut r = Rec::new("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap();
+        r.config.nvr = format!("127.0.0.1:{}", fake_nvr());
+        r.on_text("v1", r#"{"type":"rec","action":"download","from":"2026-12-10T12:00","to":"2026-12-10T12:01"}"#);
+        let tmp = r.downloads["v1"].tmp.clone();
+        r.on_text("v1", r#"{"type":"rec","action":"download_cancel"}"#);
+        assert!(r.downloads.is_empty());
+        let texts: Vec<Value> = r.poll().into_iter().filter_map(|o| match o { RecOut::Text { text, .. } => serde_json::from_str(&text).ok(), _ => None }).collect();
+        assert_eq!(texts.last().unwrap()["message"], fetch::CANCELLED);
+        thread::sleep(Duration::from_millis(300));
+        assert!(!tmp.exists(), "一時ファイルは残さない");
+
+        r.on_text("v2", r#"{"type":"rec","action":"download","from":"2026-12-10T12:00","to":"2026-12-10T12:01"}"#);
+        r.retain(|id| id != "v2");
+        assert!(r.downloads.is_empty());
+        // 取り出していない人の取り消しは何も返さない
+        r.on_text("v3", r#"{"type":"rec","action":"download_cancel"}"#);
+        assert!(r.poll().iter().all(|o| !matches!(o, RecOut::Text { viewer_id, .. } if viewer_id == "v3")));
     }
 }
