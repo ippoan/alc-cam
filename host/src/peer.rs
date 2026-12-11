@@ -354,6 +354,11 @@ impl Viewer {
         }
     }
 
+    /// 録画の再生の caps (後から分かったとき。`hello` の送り直しにも入る)
+    pub fn set_rec_caps(&mut self, text: &str) {
+        self.rec_caps = Some(text.to_string());
+    }
+
     /// データチャネル `ptz` へ 1 通 (録画の取り出しの中身など)。SCTP に空きが無い・開いていなければ false (送り直す側が持ち越す)
     pub fn try_send_ptz(&mut self, binary: bool, data: &[u8]) -> bool {
         self.ptz.and_then(|id| self.rtc.channel(id)).is_some_and(|mut ch| ch.write(binary, data).unwrap_or(false))

@@ -39,14 +39,16 @@ dependencies = [
 
 [[package]]
 name = "alc-cam-host"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "base64 0.22.1",
  "cam-audio",
  "cam-idis",
+ "cam-mp4",
  "cam-pointer",
  "cam-ptz",
  "cam-rtsp",
+ "cam-sd",
  "serde",
  "serde_json",
  "sha2",

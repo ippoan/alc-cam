@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
@@ -55,6 +55,8 @@ pub enum RecOut {
     Frame { viewer_id: String, frame: Frame },
     /// 再生が終わった (録画の終わり・失敗)。その見る人の映像をライブに戻す
     Live { viewer_id: String },
+    /// 録画を見られると分かった (SD の一覧が読めた)。全員へ caps を送り、以後の caps にも入れる
+    Caps { text: String },
 }
 
 /// RTSP の URL → NVR の接続先とチャンネル。NVR のチャンネルでなければ None
@@ -83,10 +85,131 @@ fn track_id(uri: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-enum Ev {
+pub(crate) enum Ev {
     Frame(Frame),
     Pos(String),
+    /// 待っている間の知らせ (見る側の文言)
+    Note(String),
     End(String),
+}
+
+/// 取り出した MP4 の見出しに使う中身
+pub(crate) struct DlInfo {
+    pub name: String,
+    pub first: u32,
+    pub last: u32,
+    pub frames: u64,
+    pub gaps: u32,
+}
+
+/// 録画の出どころ (IDIS の NVR / TS-NS320W の SD)。時刻はどちらも録画機の壁時計 (`cam_idis::proto` の詰めた u32)
+pub(crate) trait Backend: Send + Sync {
+    /// 見る側へ出す caps (`type: "rec", event: "caps"` の残りの欄)。まだ分からなければ None
+    fn caps(&self) -> Option<Value>;
+    /// 録画のある日 (`YYYY-MM-DD`、新しい順)
+    fn days(&self) -> Result<Vec<String>, String>;
+    /// その日の 0〜23 時の録画の有無 (24 個)
+    fn hours(&self, day: u32) -> Result<Vec<bool>, String>;
+    /// `from` から等倍で流す (`out` が速さと止める合図を持つ)
+    fn play(&self, from: u32, out: &mut Pacer) -> Result<(), String>;
+    /// `[from, to]` を MP4 にして `path` に書く
+    fn download(&self, from: u32, to: u32, path: &Path, progress: &mut dyn FnMut(&fetch::Progress) -> bool) -> Result<DlInfo, String>;
+}
+
+/// 再生のフレームを等倍で送る (前のフレームからの長さを足した時刻まで待つ)
+pub(crate) struct Pacer<'a> {
+    tx: &'a SyncSender<Ev>,
+    stop: &'a AtomicBool,
+    t0: Instant,
+    out_ms: u64,
+    last_pos: Option<Instant>,
+    started: bool,
+}
+
+impl Pacer<'_> {
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// 1 フレーム。`dur_ms` は前のフレームからの長さ (最初は無視)。`time` はそのフレームの録画の時刻。止めるなら false
+    pub fn frame(&mut self, key: bool, data: Vec<u8>, dur_ms: u32, time: u32) -> bool {
+        if self.started {
+            self.out_ms += u64::from(if dur_ms == 0 || dur_ms > 1000 { DEFAULT_FRAME_MS } else { dur_ms });
+        }
+        self.started = true;
+        let due = self.t0 + Duration::from_millis(self.out_ms);
+        while let Some(wait) = due.checked_duration_since(Instant::now()) {
+            if self.stopped() {
+                return false;
+            }
+            thread::sleep(wait.min(Duration::from_millis(50)));
+        }
+        if self.stopped() || self.tx.send(Ev::Frame(Frame { key, ts: self.out_ms * 90, data: data.into() })).is_err() {
+            return false;
+        }
+        if self.last_pos.is_none_or(|t| t.elapsed() >= POS_EVERY) {
+            self.last_pos = Some(Instant::now());
+            return self.tx.send(Ev::Pos(proto::fmt_time(time))).is_ok();
+        }
+        true
+    }
+
+    /// 待っている間の知らせ (SD のファイルを読み込み中など)。止めるなら false
+    pub fn note(&mut self, message: &str) -> bool {
+        !self.stopped() && self.tx.send(Ev::Note(message.to_string())).is_ok()
+    }
+}
+
+/// IDIS の NVR のチャンネル
+struct Idis {
+    config: Config,
+    cam: u32,
+}
+
+impl Backend for Idis {
+    fn caps(&self) -> Option<Value> {
+        Some(json!({ "channel": self.cam + 1 }))
+    }
+
+    fn days(&self) -> Result<Vec<String>, String> {
+        let mut s = idis::connect(&self.config)?;
+        let days = fetch::list_days(&mut s)?;
+        Ok(days.iter().rev().filter(|d| d.cams.contains(&self.cam)).map(|d| date(d.day)).collect())
+    }
+
+    fn hours(&self, day: u32) -> Result<Vec<bool>, String> {
+        let mut s = idis::connect(&self.config)?;
+        let hours = fetch::list_day(&mut s, day)?.unwrap_or_default();
+        Ok((0..24).map(|h| hours.get(h).is_some_and(|c| c.contains(&self.cam))).collect())
+    }
+
+    fn play(&self, from: u32, out: &mut Pacer) -> Result<(), String> {
+        let mut s = idis::connect(&self.config)?;
+        let mut r = Reader::start(&mut s, self.cam, from, proto::add_secs(from, PLAY_SPAN_SECS))?;
+        let mut last_ms = None::<u32>;
+        while let Some(batch) = r.next_batch(&mut s)? {
+            for f in batch {
+                let d = last_ms.map_or(0, |p| f.ms.wrapping_sub(p));
+                last_ms = Some(f.ms);
+                if !out.frame(f.key, f.es, d, f.time) {
+                    return Ok(());
+                }
+            }
+            if out.stopped() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn download(&self, from: u32, to: u32, path: &Path, progress: &mut dyn FnMut(&fetch::Progress) -> bool) -> Result<DlInfo, String> {
+        let mut s = idis::connect(&self.config)?;
+        let file = File::create(path).map_err(|e| format!("一時ファイルを作れません: {e}"))?;
+        let (sum, w) = fetch::fetch(&mut s, self.cam, from, to, BufWriter::new(file), progress)?;
+        drop(w);
+        let name = format!("CH{}_{}_{}.mp4", self.cam + 1, compact(sum.first), compact(sum.last));
+        Ok(DlInfo { name, first: sum.first, last: sum.last, frames: sum.frames, gaps: sum.gaps })
+    }
 }
 
 /// 見る人 1 人ぶんの再生 (止めると NVR への接続を閉じる)
@@ -162,13 +285,14 @@ impl Drop for Dl {
 
 enum DlEv {
     Progress(fetch::Progress),
-    Ready(fetch::Summary, u64),
+    Ready(DlInfo, u64),
     Failed(String),
 }
 
 pub struct Rec {
-    config: Config,
-    cam: u32,
+    backend: Arc<dyn Backend>,
+    /// caps を一度出した (SD は分かった時に [`RecOut::Caps`] で全員へ出す)
+    caps_sent: bool,
     plays: HashMap<String, Play>,
     downloads: HashMap<String, Dl>,
     /// 一覧の答え (別スレッド) → main
@@ -177,16 +301,27 @@ pub struct Rec {
 }
 
 impl Rec {
-    /// このカメラが NVR のチャンネルなら Some
+    /// このカメラが NVR のチャンネル (RTSP の path が `trackID=N`) なら IDIS、それ以外で資格情報があれば SD
+    /// (TS-NS320W 系。SD の一覧が読めたら caps を出す)。資格情報が無ければ None
     pub fn new(rtsp_url: &str) -> Option<Rec> {
-        let (config, cam) = target(rtsp_url)?;
-        let (tx, rx) = mpsc::channel();
-        Some(Rec { config, cam, plays: HashMap::new(), downloads: HashMap::new(), tx, rx })
+        let backend: Arc<dyn Backend> = match target(rtsp_url) {
+            Some((config, cam)) => Arc::new(Idis { config, cam }),
+            None => Arc::new(crate::rec_sd::Sd::new(rtsp_url)?.into_backend()),
+        };
+        Some(Self::with_backend(backend))
     }
 
-    /// データチャネルが開いたとき・`hello` で送る。見る側はこれを見て「録画を見る」を出す
-    pub fn caps(&self) -> String {
-        json!({ "type": "rec", "event": "caps", "channel": self.cam + 1 }).to_string()
+    pub(crate) fn with_backend(backend: Arc<dyn Backend>) -> Rec {
+        let (tx, rx) = mpsc::channel();
+        Rec { backend, caps_sent: false, plays: HashMap::new(), downloads: HashMap::new(), tx, rx }
+    }
+
+    /// データチャネルが開いたとき・`hello` で送る。見る側はこれを見て「録画を見る」を出す (まだ分からなければ None)
+    pub fn caps(&self) -> Option<String> {
+        let mut v = self.backend.caps()?;
+        v["type"] = json!("rec");
+        v["event"] = json!("caps");
+        Some(v.to_string())
     }
 
     /// `type: "rec"` なら受けて Some (中身は Some(true) = その人の映像を録画に切り替える / Some(false) = ライブに戻す)。
@@ -205,7 +340,7 @@ impl Rec {
                 None
             }
             Cmd::Play(from) => {
-                self.plays.insert(viewer_id.to_string(), start_play(self.config.clone(), self.cam, from));
+                self.plays.insert(viewer_id.to_string(), start_play(self.backend.clone(), from));
                 let from = proto::fmt_time(from);
                 self.reply(viewer_id, json!({ "type": "rec", "event": "state", "state": "playing", "from": from }));
                 Some(true)
@@ -218,7 +353,7 @@ impl Rec {
             Cmd::Download(from, to) => {
                 let n = DL_SEQ.fetch_add(1, Ordering::Relaxed);
                 let tmp = std::env::temp_dir().join(format!("alc-cam-rec-{}-{n}.mp4.part", std::process::id()));
-                let dl = start_download(self.config.clone(), self.cam, from, to, tmp);
+                let dl = start_download(self.backend.clone(), from, to, tmp);
                 // 前の取り出しは止める (一時ファイルも消える)
                 self.downloads.insert(viewer_id.to_string(), dl);
                 let (from, to) = (proto::fmt_time(from), proto::fmt_time(to));
@@ -295,12 +430,19 @@ impl Rec {
 
     pub fn poll(&mut self) -> Vec<RecOut> {
         let mut out: Vec<RecOut> = self.rx.try_iter().collect();
+        if !self.caps_sent {
+            if let Some(text) = self.caps() {
+                self.caps_sent = true;
+                out.push(RecOut::Caps { text });
+            }
+        }
         let mut ended = Vec::new();
         for (id, p) in &self.plays {
             loop {
                 match p.rx.try_recv() {
                     Ok(Ev::Frame(frame)) => out.push(RecOut::Frame { viewer_id: id.clone(), frame }),
                     Ok(Ev::Pos(time)) => out.push(text(id, json!({ "type": "rec", "event": "pos", "time": time }))),
+                    Ok(Ev::Note(message)) => out.push(text(id, json!({ "type": "rec", "event": "note", "message": message }))),
                     Ok(Ev::End(message)) => {
                         out.push(text(id, json!({ "type": "rec", "event": "state", "state": "live", "message": message })));
                         ended.push(id.clone());
@@ -328,9 +470,8 @@ impl Rec {
                     }
                     DlEv::Ready(sum, size) => match File::open(&d.tmp) {
                         Ok(file) => {
-                            let name = format!("CH{}_{}_{}.mp4", self.cam + 1, compact(sum.first), compact(sum.last));
                             let header = json!({
-                                "type": "rec", "event": "dl", "state": "sending", "name": name, "size": size,
+                                "type": "rec", "event": "dl", "state": "sending", "name": sum.name, "size": size,
                                 "first": proto::fmt_time(sum.first), "last": proto::fmt_time(sum.last), "frames": sum.frames, "gaps": sum.gaps,
                             });
                             d.sending = Some(Sending { file, pending: None, header: Some(header.to_string()), done: false });
@@ -357,24 +498,15 @@ impl Rec {
         let _ = self.tx.send(text(viewer_id, v));
     }
 
-    /// 一覧は NVR に繋いで読むので別スレッドで (映像を止めない)
+    /// 一覧は録画機に繋いで読むので別スレッドで (映像を止めない)
     fn list(&self, viewer_id: &str, cmd: Cmd) {
-        let (config, cam, tx, id) = (self.config.clone(), self.cam, self.tx.clone(), viewer_id.to_string());
+        let (backend, tx, id) = (self.backend.clone(), self.tx.clone(), viewer_id.to_string());
         thread::spawn(move || {
-            let res = idis::connect(&config).and_then(|mut s| match cmd {
-                Cmd::Days => {
-                    let days = fetch::list_days(&mut s)?;
-                    let mut days: Vec<String> = days.iter().filter(|d| d.cams.contains(&cam)).map(|d| date(d.day)).collect();
-                    days.reverse();
-                    Ok(json!({ "type": "rec", "event": "days", "days": days }))
-                }
-                Cmd::Day(day) => {
-                    let hours = fetch::list_day(&mut s, day)?.unwrap_or_default();
-                    let hours: Vec<bool> = (0..24).map(|h| hours.get(h).is_some_and(|c| c.contains(&cam))).collect();
-                    Ok(json!({ "type": "rec", "event": "day", "date": date(day), "hours": hours }))
-                }
+            let res = match cmd {
+                Cmd::Days => backend.days().map(|days| json!({ "type": "rec", "event": "days", "days": days })),
+                Cmd::Day(day) => backend.hours(day).map(|hours| json!({ "type": "rec", "event": "day", "date": date(day), "hours": hours })),
                 _ => unreachable!("一覧だけ"),
-            });
+            };
             let v = res.unwrap_or_else(|message| json!({ "type": "rec", "event": "error", "message": message }));
             let _ = tx.send(text(&id, v));
         });
@@ -394,23 +526,20 @@ fn compact(v: u32) -> String {
     proto::fmt_time(v).replace(['-', ':'], "").replace(' ', "-")
 }
 
-/// 取り出しのスレッド: NVR から MP4 を一時ファイルに作る
-fn start_download(config: Config, cam: u32, from: u32, to: u32, tmp: PathBuf) -> Dl {
+/// 取り出しのスレッド: 録画機から MP4 を一時ファイルに作る
+fn start_download(backend: Arc<dyn Backend>, from: u32, to: u32, tmp: PathBuf) -> Dl {
     let (tx, rx) = mpsc::channel::<DlEv>();
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let path = tmp.clone();
     thread::spawn(move || {
         let res = (|| {
-            let mut s = idis::connect(&config)?;
-            let file = File::create(&path).map_err(|e| format!("一時ファイルを作れません: {e}"))?;
-            let (sum, w) = fetch::fetch(&mut s, cam, from, to, BufWriter::new(file), &mut |p| {
+            let info = backend.download(from, to, &path, &mut |p| {
                 let _ = tx.send(DlEv::Progress(p.clone()));
                 !flag.load(Ordering::Relaxed)
             })?;
-            drop(w);
             let size = fs::metadata(&path).map_err(|e| e.to_string())?.len();
-            Ok::<_, String>((sum, size))
+            Ok::<_, String>((info, size))
         })();
         if flag.load(Ordering::Relaxed) {
             let _ = fs::remove_file(&path);
@@ -424,61 +553,20 @@ fn start_download(config: Config, cam: u32, from: u32, to: u32, tmp: PathBuf) ->
     Dl { stop, rx, tmp, sending: None }
 }
 
-/// 再生のスレッド: NVR から読み、ミリ秒カウンタどおりの速さで送る。止められる・見る側が居なくなったら閉じる
-fn start_play(config: Config, cam: u32, from: u32) -> Play {
-    // main が遅れたら NVR を読むのを待つ (溜め込まない)
+/// 再生のスレッド: 録画機から読み、等倍で送る。止められる・見る側が居なくなったら閉じる
+fn start_play(backend: Arc<dyn Backend>, from: u32) -> Play {
+    // main が遅れたら録画機を読むのを待つ (溜め込まない)
     let (tx, rx) = mpsc::sync_channel::<Ev>(64);
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     thread::spawn(move || {
-        let res = play(&config, cam, from, &tx, &flag);
+        let mut out = Pacer { tx: &tx, stop: &flag, t0: Instant::now(), out_ms: 0, last_pos: None, started: false };
+        let res = backend.play(from, &mut out);
         if !flag.load(Ordering::Relaxed) {
             let _ = tx.send(Ev::End(res.err().unwrap_or_else(|| "録画の終わりまで再生しました".into())));
         }
     });
     Play { rx, stop }
-}
-
-fn play(config: &Config, cam: u32, from: u32, tx: &SyncSender<Ev>, stop: &AtomicBool) -> Result<(), String> {
-    let mut s = idis::connect(config)?;
-    let mut r = Reader::start(&mut s, cam, from, proto::add_secs(from, PLAY_SPAN_SECS))?;
-    let t0 = Instant::now();
-    let (mut out_ms, mut last_ms, mut last_pos) = (0u64, None::<u32>, None::<Instant>);
-    while let Some(batch) = r.next_batch(&mut s)? {
-        for f in batch {
-            let d = last_ms.map_or(0, |p| match f.ms.wrapping_sub(p) {
-                0 => DEFAULT_FRAME_MS,
-                d if d > 1000 => DEFAULT_FRAME_MS,
-                d => d,
-            });
-            out_ms += u64::from(d);
-            last_ms = Some(f.ms);
-            let due = t0 + Duration::from_millis(out_ms);
-            while let Some(wait) = due.checked_duration_since(Instant::now()) {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                thread::sleep(wait.min(Duration::from_millis(50)));
-            }
-            if stop.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            let frame = Frame { key: f.key, ts: out_ms * 90, data: f.es.into() };
-            if tx.send(Ev::Frame(frame)).is_err() {
-                return Ok(());
-            }
-            if last_pos.is_none_or(|t| t.elapsed() >= POS_EVERY) {
-                last_pos = Some(Instant::now());
-                if tx.send(Ev::Pos(proto::fmt_time(f.time))).is_err() {
-                    return Ok(());
-                }
-            }
-        }
-        if stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -520,11 +608,11 @@ mod tests {
     #[test]
     fn caps_and_live_reply() {
         let mut r = Rec::new("rtsp://admin:pw@192.0.2.10:554/trackID=2").unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&r.caps()).unwrap(), json!({"type":"rec","event":"caps","channel":2}));
+        assert_eq!(serde_json::from_str::<Value>(&r.caps().unwrap()).unwrap(), json!({"channel":2,"type":"rec","event":"caps"}));
         assert_eq!(r.on_text("v1", r#"{"type":"hello"}"#), None);
         assert_eq!(r.on_text("v1", r#"{"type":"rec","action":"live"}"#), Some(Some(false)));
         assert_eq!(r.on_text("v1", r#"{"type":"rec","action":"zzz"}"#), Some(None));
-        let out = r.poll();
+        let out: Vec<RecOut> = r.poll().into_iter().filter(|o| !matches!(o, RecOut::Caps { .. })).collect();
         let texts: Vec<Value> = out
             .iter()
             .map(|o| match o {
@@ -561,12 +649,12 @@ mod tests {
         port
     }
 
-    fn wait_for(r: &mut Rec, until: impl Fn(&[RecOut]) -> bool) -> Vec<RecOut> {
+    pub(crate) fn wait_for(r: &mut Rec, until: impl Fn(&[RecOut]) -> bool) -> Vec<RecOut> {
         let mut all = Vec::new();
         let t0 = Instant::now();
         while !until(&all) {
             assert!(t0.elapsed() < Duration::from_secs(20), "来ない: {all:?}");
-            all.extend(r.poll());
+            all.extend(r.poll().into_iter().filter(|o| !matches!(o, RecOut::Caps { .. })));
             thread::sleep(Duration::from_millis(20));
         }
         all
@@ -575,7 +663,7 @@ mod tests {
     #[test]
     fn lists_and_plays_from_the_nvr() {
         let mut r = Rec::new("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap();
-        r.config.nvr = format!("127.0.0.1:{}", fake_nvr());
+        r.backend = Arc::new(Idis { config: Config { nvr: format!("127.0.0.1:{}", fake_nvr()), ..target("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap().0 }, cam: 0 });
 
         assert_eq!(r.on_text("v1", r#"{"type":"rec","action":"days"}"#), Some(None));
         assert_eq!(r.on_text("v1", r#"{"type":"rec","action":"day","date":"2026-12-10"}"#), Some(None));
@@ -607,7 +695,7 @@ mod tests {
     #[test]
     fn downloads_mp4_over_the_channel_with_backpressure() {
         let mut r = Rec::new("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap();
-        r.config.nvr = format!("127.0.0.1:{}", fake_nvr());
+        r.backend = Arc::new(Idis { config: Config { nvr: format!("127.0.0.1:{}", fake_nvr()), ..target("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap().0 }, cam: 0 });
         assert_eq!(r.on_text("v1", r#"{"type":"rec","action":"download","from":"2026-12-10T12:00","to":"2026-12-10T14:00"}"#), Some(None));
         // 作り終わるまで待つ (fetching の途中経過のあと sending に入る)
         let t0 = Instant::now();
@@ -659,7 +747,7 @@ mod tests {
     #[test]
     fn cancel_and_leaving_remove_the_download() {
         let mut r = Rec::new("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap();
-        r.config.nvr = format!("127.0.0.1:{}", fake_nvr());
+        r.backend = Arc::new(Idis { config: Config { nvr: format!("127.0.0.1:{}", fake_nvr()), ..target("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap().0 }, cam: 0 });
         r.on_text("v1", r#"{"type":"rec","action":"download","from":"2026-12-10T12:00","to":"2026-12-10T12:01"}"#);
         let tmp = r.downloads["v1"].tmp.clone();
         r.on_text("v1", r#"{"type":"rec","action":"download_cancel"}"#);
@@ -675,5 +763,23 @@ mod tests {
         // 取り出していない人の取り消しは何も返さない
         r.on_text("v3", r#"{"type":"rec","action":"download_cancel"}"#);
         assert!(r.poll().iter().all(|o| !matches!(o, RecOut::Text { viewer_id, .. } if viewer_id == "v3")));
+    }
+
+    #[test]
+    fn plays_the_sd_across_files_and_gaps() {
+        let mut r = Rec::with_backend(Arc::new(crate::rec_sd::tests::sd_for(crate::rec_sd::tests::fake_sd_camera()).into_backend()));
+        let caps: Vec<RecOut> = r.poll();
+        assert!(matches!(&caps[..], [RecOut::Caps { text }] if text.contains("\"source\":\"sd\"")));
+        // 08:00:01 から: 1 本目の直前のキー (08:00:01) → 2 本目 → 9 時は飛ばして 10:00 → 終わり。等倍なので数秒
+        assert_eq!(r.on_text("v1", r#"{"type":"rec","action":"play","from":"2026-12-11T08:00:01"}"#), Some(Some(true)));
+        let got = wait_for(&mut r, |o| o.iter().any(|x| matches!(x, RecOut::Live { .. })));
+        let frames: Vec<&Frame> = got.iter().filter_map(|o| match o { RecOut::Frame { frame, .. } => Some(frame), _ => None }).collect();
+        assert_eq!(frames.len(), 5 + 10 + 10, "1 本目の残り 1 秒 + 2 本目 + 10 時の 1 本");
+        assert!(frames[0].key && frames[0].data.starts_with(&[0, 0, 0, 1, 0x67]), "キーには SPS/PPS を付ける");
+        assert!(frames.windows(2).all(|w| w[1].ts > w[0].ts));
+        let texts: Vec<Value> = got.iter().filter_map(|o| match o { RecOut::Text { text, .. } => serde_json::from_str(text).ok(), _ => None }).collect();
+        assert!(texts.iter().any(|v| v["event"] == "note"));
+        assert!(texts.iter().any(|v| v["event"] == "pos" && v["time"].as_str().is_some_and(|t| t.starts_with("2026-12-11 10:00"))), "{texts:?}");
+        assert_eq!(texts.last().unwrap()["state"], "live");
     }
 }
