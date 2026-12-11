@@ -360,6 +360,8 @@ host は 1 本ずつ一時フォルダに丸ごと落としてから読む (最�
 - 書き込み途中 (`_!`) のファイルは使わない (今録っている 4 分は見られない)
 - TS-NA230WP 系 (0.5.15〜): 種類のフォルダが `Event`、本体は `GET /playmp4.cgi?storage=sd&file=/<SD のパス>` (cf-flickr-cam-worker と同じ)。
   host は SD のいちばん上のフォルダのうち `Schedule` か `Event` を持つものを選び (拡張が `config` の `name` で渡すカメラ名を優先)、
+  TS-NA230WP はいちばん上もカメラ名のフォルダも空で返すので、I-O DATA の決まりの名前 `<機種>-<IP の最後の数>` (例 `TS-NA230WP-48`) の
+  `Event` / `Schedule` を直に聞いて見つける (0.5.16〜)。
   本体は `recdownload` (POST) と `playmp4.cgi` (GET) のうちうまくいった方を覚える
 - カメラが HTTP で答えたのに SD が読めない (ログインできない・並びが違う) ときは、caps に `unavailable` (理由) を入れて出す
   (`{"type":"rec","event":"caps","source":"sd","unavailable":"…"}`。見る側は「録画: 使えません」と理由を出す)。HTTP で答えないカメラ (Tapo など) は何も出さない

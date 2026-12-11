@@ -37,6 +37,8 @@ const HTTP_PORT: u16 = 80;
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// 見る種類のフォルダ (カメラ名の下)。TS-NS320W はスケジュール録画 `Schedule`、TS-NA230WP は `Event`
 const KINDS: [&str; 2] = ["Schedule", "Event"];
+/// SD のいちばん上のフォルダ (カメラ名) を一覧に出さない機種のため、`<機種>-<IP の最後の数>` で試す機種
+const MODELS: [&str; 6] = ["TS-NA230WP", "TS-NS320W", "TS-NS410W", "TS-NA220", "TS-NS310W", "TS-NS110W"];
 /// TS-NA230WP 系の本体の口 (GET。後ろに SD のパス)
 const PLAYMP4_PATH: &str = "/playmp4.cgi?storage=sd&file=";
 /// 次のファイルが無いときの最後のファイルの長さの見込み (ingest と同じ)
@@ -500,26 +502,44 @@ fn probe(http: &Http, name: &str) -> Result<Layout, Probe> {
             s => Err(Probe::Bad(format!("カメラの SD の一覧が読めません (HTTP {s})"))),
         }
     };
-    let top = list("")?;
-    let mut candidates: Vec<String> = Vec::new();
-    if safe_segment(name) {
-        candidates.push(name.to_string());
+    // いちばん上の一覧 (TS-NA230WP は空で返すことがあるので `/` でも聞く)
+    let mut top = list("")?;
+    if top.is_empty() {
+        top = list("/").unwrap_or_default();
     }
-    candidates.extend(top.iter().filter(|d| d.as_str() != name).cloned());
-    let mut seen = Vec::new();
+    let mut candidates: Vec<String> = Vec::new();
+    let mut add = |c: String| {
+        if safe_segment(&c) && !candidates.contains(&c) {
+            candidates.push(c);
+        }
+    };
+    add(name.to_string());
+    top.iter().cloned().for_each(&mut add);
+    // I-O DATA のカメラ名の決まり (`<機種>-<IP の最後の数>`。TS-NS320W-55・TS-NA230WP-48)。一覧に出ない機種のため
+    if let Some(octet) = http.host.rsplit('.').next().filter(|o| !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit())) {
+        MODELS.iter().for_each(|m| add(format!("{m}-{octet}")));
+    }
+    let mut tried = Vec::new();
     for root in &candidates {
         let Ok(under) = list(root) else { continue };
-        let kinds: Vec<String> = KINDS.iter().filter(|k| under.iter().any(|d| d == *k)).map(|k| k.to_string()).collect();
+        let mut kinds: Vec<String> = KINDS.iter().filter(|k| under.iter().any(|d| d == *k)).map(|k| k.to_string()).collect();
+        // カメラ名のフォルダを一覧に出さない機種: 種類のフォルダを直に聞く (日付のフォルダがあれば在る)
+        if kinds.is_empty() && under.is_empty() {
+            for k in KINDS {
+                if list(&format!("{root}/{k}")).is_ok_and(|days| days.iter().any(|d| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()))) {
+                    kinds.push(k.to_string());
+                }
+            }
+        }
         if !kinds.is_empty() {
             return Ok(Layout { root: root.clone(), kinds });
         }
-        seen.push(format!("{root}/[{}]", under.join(", ")));
+        tried.push(format!("{root}/[{}]", under.join(", ")));
     }
     Err(Probe::Bad(format!(
-        "カメラの SD に録画のフォルダ (Schedule / Event) が見つかりません (いちばん上: [{}]{}{})",
+        "カメラの SD に録画のフォルダ (Schedule / Event) が見つかりません (いちばん上: [{}]、試した名前: {})",
         top.join(", "),
-        if seen.is_empty() { "" } else { "、その下: " },
-        seen.join(" ")
+        tried.join(" ")
     )))
 }
 
@@ -744,7 +764,8 @@ pub(crate) mod tests {
     /// `na230`: TS-NA230WP 風 (カメラ名 TS-NA230WP-48・種類 Event・本体は playmp4.cgi の GET、recdownload は 404・
     /// いちばん上に関係ないフォルダもある)
     pub(crate) fn fake_camera(na230: bool) -> u16 {
-        let (root, kind) = if na230 { ("TS-NA230WP-48", "Event") } else { ("TS-NS320W-55", "Schedule") };
+        // 偽の TS-NA230WP は宛先 127.0.0.1 の決まりの名前 (`<機種>-<IP の最後の数>`)
+        let (root, kind) = if na230 { ("TS-NA230WP-1", "Event") } else { ("TS-NS320W-55", "Schedule") };
         use std::net::TcpListener;
         let files: Vec<(&str, String, Vec<u8>)> = vec![
             ("08", format!("{kind}20261211_080000.mp4"), mp4(2)),
@@ -773,12 +794,11 @@ pub(crate) mod tests {
                 };
                 if let Some(dir) = line.split("dir=").nth(1).map(|d| d.split('&').next().unwrap_or("").to_string()) {
                     let d = dir.as_str();
-                    let xml = if d.is_empty() {
-                        if na230 {
-                            format!(r#"<SDCard><Dir name="LOST.DIR" path="/"></Dir><Dir name="{root}" path="/"></Dir></SDCard>"#)
-                        } else {
-                            format!(r#"<SDCard><Dir name="{root}" path="/"></Dir></SDCard>"#)
-                        }
+                    let xml = if na230 && (d.is_empty() || d == "/" || d == root) {
+                        // 本物の TS-NA230WP はいちばん上もカメラ名のフォルダも空で返す (種類のフォルダを直に聞けば答える)
+                        "<SDCard></SDCard>".to_string()
+                    } else if d.is_empty() {
+                        format!(r#"<SDCard><Dir name="{root}" path="/"></Dir></SDCard>"#)
                     } else if d == root {
                         format!(r#"<SDCard><Dir name="{kind}" path="x"></Dir><Dir name="Snapshot" path="x"></Dir></SDCard>"#)
                     } else if d == format!("{root}/{kind}") {
@@ -845,17 +865,17 @@ pub(crate) mod tests {
     #[test]
     fn na230_layout_event_folder_and_playmp4() {
         let port = fake_camera(true);
-        // いちばん上に関係ないフォルダがあっても、種類のフォルダを持つ方を選ぶ (名前の手がかりが無くても)
-        assert_eq!(probe(&http(port), "").unwrap(), Layout { root: "TS-NA230WP-48".into(), kinds: vec!["Event".into()] });
-        assert_eq!(probe(&http(port), "TS-NA230WP-48").unwrap().root, "TS-NA230WP-48");
-        let sd = Sd::with(http(port), probe(&http(port), "TS-NA230WP-48").unwrap());
+        // いちばん上もカメラ名のフォルダも空で返す: 決まりの名前 (`<機種>-<IP の最後の数>`) の種類のフォルダを直に聞いて見つける
+        // (録画の画面のカメラ名が SD の名前と違っても)
+        assert_eq!(probe(&http(port), "honsha-kyuyu").unwrap(), Layout { root: "TS-NA230WP-1".into(), kinds: vec!["Event".into()] });
+        let sd = Sd::with(http(port), probe(&http(port), "").unwrap());
         let b = sd.into_backend();
         assert_eq!(b.days().unwrap(), ["2026-12-11"]);
         let out = Tmp(tmp_path());
         let info = b
             .download(proto::parse_time("2026-12-11 08:00:01").unwrap(), proto::parse_time("2026-12-11 08:00:03").unwrap(), &out.0, &mut |_| true)
             .unwrap();
-        assert!(info.name.starts_with("TS-NA230WP-48_20261211-08000"), "{}", info.name);
+        assert!(info.name.starts_with("TS-NA230WP-1_20261211-08000"), "{}", info.name);
         // recdownload は 404 → playmp4.cgi で取れ、以後はそちらから
         assert_eq!(b.0.mode.load(Ordering::Relaxed), 1);
         assert!(read_moov(&out.0).unwrap().track(Kind::Video).unwrap().samples.len() >= 10);
@@ -883,7 +903,7 @@ pub(crate) mod tests {
         let p401 = serve(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
         assert!(matches!(probe(&http(p401), ""), Err(Probe::Bad(w)) if w.contains("ログインできません")));
         let other = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 47\r\n\r\n<SDCard><Dir name=\"DCIM\" path=\"/\"></Dir></SDCard>");
-        assert!(matches!(probe(&http(other), ""), Err(Probe::Bad(w)) if w.contains("Schedule / Event") && w.contains("DCIM")));
+        assert!(matches!(probe(&http(other), ""), Err(Probe::Bad(w)) if w.contains("Schedule / Event") && w.contains("DCIM") && w.contains("TS-NA230WP-1/")));
     }
 
     pub(crate) fn sd_for(port: u16) -> Sd {
