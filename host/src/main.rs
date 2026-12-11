@@ -6,7 +6,9 @@
 //!   拡張 ──stdin──▶ config / start / stop / sdp_answer / ice_candidate   (config 以外は viewer_id 付き)
 //!                   update_check   (自己更新。見る人が居ない時は拡張がこれだけのために起動する)
 //!                   pointer        (画面共有の見る側のポインタ。カメラの host が居なければ拡張がこれだけのために起動する)
+//!                   idis_list / idis_list_day / idis_fetch / idis_cancel   (IDIS の NVR の録画。`idis`。拡張がこれだけのために起動する)
 //!   拡張 ◀─stdout── ready / sdp_offer / camera / peer / log / update / restart
+//!                   idis_days / idis_hours / idis_progress / idis_done / idis_error
 //!
 //! 首振りは映像と同じ PeerConnection のデータチャネル `ptz` で見る側から直接届き、カメラの管理画面 (HTTP) へ送る
 //! (`ptz`。拡張は関わらない)。
@@ -35,6 +37,12 @@
 
 mod camera;
 mod hub;
+// IDIS の NVR の録画は Windows 7 向けの 32 ビット host には入れない (`idis_off` は「使えません」を返すだけ)
+#[cfg(not(target_vendor = "win7"))]
+mod idis;
+#[cfg(target_vendor = "win7")]
+#[path = "idis_off.rs"]
+mod idis;
 mod lock;
 mod native;
 mod peer;
@@ -67,8 +75,13 @@ const MAX_WAIT: Duration = Duration::from_millis(5);
 /// 見る人が居ないときに stdin を待つ時間。RTSP を張っている間はフレームを溜めない (GOP を新しく保つ) よう短く
 const IDLE_WAIT_RTSP: Duration = Duration::from_millis(20);
 const IDLE_WAIT: Duration = Duration::from_millis(500);
+const IDLE_WAIT_IDIS: Duration = Duration::from_millis(100);
 
 fn main() {
+    // `alc-cam-host idis-setup …` 等 (人が打つ。Chrome からの起動の引数は拡張の origin)
+    if let Some(code) = idis::cli(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     str0m::crypto::from_feature_flags().install_process_default();
     pointer::init();
 
@@ -123,6 +136,8 @@ fn main() {
     let mut floor = cam_audio::Floor::default();
     let mut talk: Option<Talk> = None;
     let mut pointer = pointer::Pointer::default();
+    // IDIS の NVR の録画 (最初の idis_* で起動する。1 件ずつ別スレッド)
+    let mut idis: Option<idis::Idis> = None;
 
     loop {
         // 話す人の入れ替わり (この巡で起きたもの)。最後に全員へ知らせ、カメラのスピーカーを開け閉めする
@@ -133,6 +148,8 @@ fn main() {
             (true, true) => IDLE_WAIT_RTSP,
             // ポインタが出ている間は、間引いた move と 3 秒の非表示を遅らせない
             (true, false) if pointer.is_active() => cam_pointer::MAX_RATE,
+            // 録画の取り出し中は途中経過を遅らせない
+            (true, false) if idis.as_ref().is_some_and(|i| i.is_busy()) => IDLE_WAIT_IDIS,
             (true, false) => IDLE_WAIT,
         };
         let msg = match rx.recv_timeout(wait) {
@@ -211,6 +228,23 @@ fn main() {
                 pointer.on_message(&viewer_id, &p.to_string(), Instant::now(), &mut |message| {
                     out(Out::Log { message })
                 });
+            }
+            Some(Ok(In::IdisList { id })) => idis.get_or_insert_with(idis::Idis::start).send(idis::Job::List { id }),
+            Some(Ok(In::IdisListDay { id, date })) => {
+                idis.get_or_insert_with(idis::Idis::start).send(idis::Job::ListDay { id, date })
+            }
+            Some(Ok(In::IdisFetch { id, cam, from, to })) => {
+                idis.get_or_insert_with(idis::Idis::start).send(idis::Job::Fetch { id, cam, from, to })
+            }
+            Some(Ok(In::IdisCancel { id })) => {
+                if let Some(i) = &idis {
+                    i.cancel(&id);
+                }
+            }
+        }
+        if let Some(i) = &idis {
+            while let Ok(m) = i.rx.try_recv() {
+                out(m);
             }
         }
 

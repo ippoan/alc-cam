@@ -1,0 +1,13 @@
+# IDIS の NVR (DirectIP、TCP 8016) から録画を取り出す: TLV・フレーム・日時・ログイン・録画一覧・フレーム要求・
+# 途切れの飛ばし・MP4 への書き出し。ソケットとファイルは持たない (Read + Write / Write + Seek を受け取る)。
+# 参考実装 (動作確認済み) は非公開の ippoan/idis-rec。host (`host/src/idis.rs`) が TCP とファイルを持つ。
+[package]
+name = "cam-idis"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sha2 = "0.10"
+mp4 = "0.14.0"
+bytes = "1"

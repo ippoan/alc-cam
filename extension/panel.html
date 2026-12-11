@@ -22,6 +22,33 @@
   <!-- カメラごと (順位・host・シグナリング・見る人・カメラ・映像)。panel.js が担当カメラの数だけ描く -->
   <div id="cams"></div>
 
+  <!-- IDIS の NVR の録画 (0.5.8〜)。panel.js → background (lib/idis.js) → host -->
+  <section id="idis">
+    <h2>IDIS 録画の取り出し</h2>
+    <p class="note">NVR の接続先とパスワードは、この PC の host の設定 (idis.json) にあります。
+      取り出した MP4 もこの PC に保存します。時刻は NVR の時計です。</p>
+    <div class="row">
+      <button id="idis-list" class="small" type="button">録画のある日を読む</button>
+      <select id="idis-day" hidden></select>
+    </div>
+    <p id="idis-list-st" class="note"></p>
+    <table id="idis-hours" hidden></table>
+    <div class="row">
+      <label>カメラ <select id="idis-cam"></select></label>
+    </div>
+    <div class="row">
+      <label>開始 <input id="idis-from" type="datetime-local" step="1"></label>
+    </div>
+    <div class="row">
+      <label>終了 <input id="idis-to" type="datetime-local" step="1"></label>
+    </div>
+    <div class="row">
+      <button id="idis-fetch" class="small" type="button">取り出し</button>
+      <button id="idis-cancel" class="small running" type="button" hidden>中止</button>
+    </div>
+    <p id="idis-fetch-st"></p>
+  </section>
+
   <script type="module" src="panel.js"></script>
 </body>
 </html>
