@@ -1,6 +1,7 @@
 //! カーソルを動かす・押す・波紋 (Windows)。専用のスレッドで Win32 のメッセージループを回し、`Draw` をチャネルで受ける。
 //!
-//! - カーソル: `SetCursorPos` で本物のカーソルを動かす。押すのは `SendInput` (左ボタンの down → up)
+//! - カーソル: `SendInput` の絶対座標の移動 (タッチで隠れたカーソルも表に出る) + `SetCursorPos` で本物のカーソルを動かす。
+//!   押すのは `SendInput` (左ボタンの down → up)
 //! - 波紋: 押した所に、送り手の色の輪を広げながら薄くして消す窓を出す。`WS_POPUP` + `WS_EX_TOPMOST | WS_EX_LAYERED |
 //!   WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` (最前面・半透明・クリックは下の窓へ素通し・タスクバーに出ない・
 //!   入力を奪わない)。`SetWindowRgn` で輪の形に切り抜き、`SetWindowPos(SWP_NOACTIVATE)` で広げる
@@ -21,12 +22,16 @@ use windows_sys::Win32::Graphics::Gdi::{
     SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, RGN_DIFF,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetWindowLongPtrW, PeekMessageW, RegisterClassW,
-    SetCursorPos, SetLayeredWindowAttributes, SetProcessDPIAware, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HWND_TOPMOST,
-    LWA_ALPHA, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetSystemMetrics, GetWindowLongPtrW, PeekMessageW,
+    RegisterClassW, SetCursorPos, SetLayeredWindowAttributes, SetProcessDPIAware, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::Draw;
@@ -86,10 +91,40 @@ struct Ripple {
     started: Option<Instant>,
 }
 
-/// プライマリモニター上の位置へ本物のカーソルを動かす
+/// プライマリモニター上の位置へ本物のカーソルを動かす。
+///
+/// まず `SendInput` の絶対座標の移動 (マウスを動かしたのと同じ入力) で動かす。タッチパネルの PC では、最後の操作が
+/// タッチだと Windows がカーソルを隠し、`SetCursorPos` だけでは隠れたまま動く (画面共有にも映らない)。マウスの入力が
+/// 来るとカーソルが表に出る。絶対座標は 0..65535 に丸めるので、最後に `SetCursorPos` で画素ぴったりに合わせる
 fn move_cursor(pos: Pos) {
     let (x, y) = cam_pointer::to_screen(pos, primary());
-    unsafe { SetCursorPos(x, y) };
+    let (dx, dy) = cam_pointer::to_absolute((x, y), virtual_desktop());
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe {
+        SendInput(1, &input, size_of::<INPUT>() as i32);
+        SetCursorPos(x, y);
+    }
+}
+
+/// 仮想画面 (全モニターを囲む矩形。物理ピクセル)
+fn virtual_desktop() -> Rect {
+    unsafe {
+        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        Rect { left, top, right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+    }
 }
 
 /// 今のカーソルの位置で左クリック (down → up)
