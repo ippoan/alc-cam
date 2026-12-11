@@ -68,6 +68,7 @@ WebRTC (P2P) で見る側へ届ける。alc-gw (Go の常駐アプリ) を置か
 | `crates/cam-ptz/` | 首振り (パン・チルト・プリセット) の命令の交通整理と CGI (HTTP Digest) の組み立て (I/O を持たない)。見る側とはデータチャネル `ptz` |
 | `crates/cam-audio/` | 音声: カメラの AAC → PCMU (聞く)、見る側の PCMU → AAC (`audio/transmit.cgi` へ話す)、通話の順番 (1 人だけ・後から押した人が優先)。I/O を持たない。`docs/host-protocol.md` の「音声」 |
 | `crates/cam-pointer/` | 画面共有のマウス: `pointer` の解析・黒帯の補正 (見る側の式の正本)・割合 → 画面座標・30Hz の間引き・送り手ごとの色 (I/O を持たない)。カーソルを動かし押すのは `host/src/pointer.rs` (Windows だけ)。`docs/host-protocol.md` の「画面共有のマウス」 |
+| `crates/cam-idis/` | IDIS の NVR (DirectIP、TCP 8016) の録画一覧・取り出し・MP4 への書き出し (ソケットとファイルは持たない)。host の `idis.rs` が使う。`docs/host-protocol.md` の「IDIS の NVR の録画」 |
 | `ingest/` | SD 録画の時間指定の切り出しを R2 に置く Worker `alc-cam-sd-ingest` (wasm32、別 workspace) |
 
 ## 拠点 PC への入れ方 (Windows)
@@ -174,6 +175,24 @@ wrangler 4.58 では手元の dev から VPC に繋がらない (preview セッ�
 手元の dev から本物の R2 (`remote = true`) へ 100MB を流すと途中で切れるので、R2 は手元の模擬で確かめる。
 手元のファイルだけで切り出しを試すなら `cargo run -p cam-mp4 --example clip -- 出力 from_ms to_ms start_ms:入力…`。
 
+## IDIS の NVR の録画の取り出し (0.5.8〜)
+
+拠点の PC のサイドパネルの「IDIS 録画の取り出し」で、録画のある日 → 時間 × カメラの表 → カメラと時間帯を選んで取り出すと、
+host が NVR から H.264 を受けて MP4 (再エンコードなし) にし、その PC に保存する (既定は `%USERPROFILE%\Videos\IDIS`)。
+NVR の接続先とパスワード (SHA-256) は host の `idis.json` にだけ置き、拡張・alc-app・DB には持たない。
+Windows 7 向けの 32 ビット host には入れない。形と中身は [docs/host-protocol.md](docs/host-protocol.md) の「IDIS の NVR の録画」。
+
+PC ごとに 1 回、コマンドプロンプトで設定する (パスワードは画面に残さないよう `set` で入れてから):
+
+```bat
+set IDIS_PASSWORD=<NVR のパスワード>
+"%LOCALAPPDATA%\alc-cam\alc-cam-host.exe" idis-setup <NVR の IP>
+"%LOCALAPPDATA%\alc-cam\alc-cam-host.exe" idis-list
+"%LOCALAPPDATA%\alc-cam\alc-cam-host.exe" idis-fetch 1 "2026-12-10 12:00:00" "2026-12-10 12:01:00"
+```
+
+**ログインはパスワードの SHA-256 を平文で送る。8016 番を社内 LAN の外に出さない。** 実機なしの確かめ方は下の「開発」。
+
 ## 開発
 
 ```bash
@@ -183,6 +202,10 @@ cd test && npm install && npx playwright-core install chromium
 node make-fixture.mjs   # 偽カメラの H.264 を作る (branded Chrome の WebCodecs を使う)
 node e2e.mjs            # 偽カメラ → host → 拡張 → cam-room → 見る側 を通す
 node e2e-priority.mjs   # 拠点 PC 2 台 (rank 1 / 2) で待機・引き継ぎ・1 位への戻り
+
+# IDIS: 偽の NVR (パスワード secret) を立てて host の idis-* を通す
+cargo run -p cam-idis --example fake_nvr -- 127.0.0.1:18016 &
+IDIS_NVR=127.0.0.1:18016 IDIS_PASSWORD=secret target/debug/alc-cam-host idis-fetch 1 "2026-12-10 11:59:00" "2026-12-10 14:30:00"
 ```
 
 `e2e-priority.mjs` が確かめること: 1 位が配信し 2 位は待機 (状態に順位と待機) / 見る人が居なくても 1 位は RTSP を 1 本張り、
@@ -211,6 +234,9 @@ RTSP は通しで同時に 1 本まで。`signaling.mjs` は cam-room の v2 (�
 keepalive の自動応答 (完全一致の ping にだけ pong) を写している。
 
 ## 未確認・未対応
+
+- IDIS: 参考実装 (非公開の ippoan/idis-rec) で実機 (RAY_DR_2208P、FW 2.2.0) のログインと .h264 の取り出しは確認済み。
+  録画一覧 (月・日)・途切れの飛ばし・MP4 の出力は実機で未確認 (偽の NVR では確認)。拡張のパネルは Windows の実機で未確認
 
 - Windows の実機 (alc-cam.msi の画面と Chrome を開いたままの上書き、host.exe、host の exe と拡張のフォルダの入れ替え。Chrome が読み込んでいるフォルダを rename できるか)。
   入れ替えの手順は `host/src/update.rs` の単体テスト、拡張の読み込み直しは e2e、GitHub の redirect の辿り方は

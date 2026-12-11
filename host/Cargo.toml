@@ -4,7 +4,7 @@
 # シグナリング (cf-alc-signaling の /cam-room) は拡張が持ち、ここへは stdin/stdout の JSON で中継される。
 [package]
 name = "alc-cam-host"
-version = "0.5.7"
+version = "0.5.8"
 edition = "2021"
 publish = false
 
@@ -24,6 +24,10 @@ base64 = "0.22"
 # 拡張の zip の展開 (deflate は pure Rust の zlib-rs)
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+
+# IDIS の NVR の録画 (`idis.rs`、0.5.8〜)。Windows 7 向けの 32 ビット host (i686-win7-windows-msvc) には入れない (`idis_off.rs`)
+[target.'cfg(not(target_vendor = "win7"))'.dependencies]
+cam-idis = { path = "../crates/cam-idis" }
 
 # 画面共有のポインタ (`pointer/win.rs`)。本物のカーソルを動かして押し (SetCursorPos・SendInput)、押した所に波紋の窓を出す
 [target.'cfg(windows)'.dependencies]

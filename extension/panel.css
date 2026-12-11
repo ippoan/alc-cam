@@ -26,3 +26,13 @@ button.small { padding: 0 8px; font-size: 12px; }
 
 #cams section { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 6px; }
 #cams h2 { font-size: 14px; margin: 0 0 4px; }
+
+#idis { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 6px; }
+#idis h2 { font-size: 14px; margin: 0 0 4px; }
+#idis .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0; }
+#idis select, #idis input { font: inherit; max-width: 100%; }
+#idis-hours { border-collapse: collapse; margin: 6px 0; font-size: 12px; }
+#idis-hours th, #idis-hours td { border: 1px solid var(--line); padding: 0 4px; text-align: center; }
+#idis-hours th { color: var(--muted); font-weight: normal; }
+#idis-hours td.rec { background: var(--accent); color: var(--bg); cursor: pointer; }
+#idis-fetch-st { overflow-wrap: anywhere; white-space: pre-line; }

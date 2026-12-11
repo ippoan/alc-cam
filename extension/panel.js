@@ -3,6 +3,7 @@
 //   「停止」(local の enabled) をここで書く → background が storage.onChanged で拾って繋ぎ直す
 //   状態 (session) を background が書く → ここで storage.onChanged を見て描く
 
+import { IDIS_KEY } from './lib/idis.js';
 import { DEFAULTS, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
 
 const $ = (id) => document.getElementById(id);
@@ -102,9 +103,126 @@ setInterval(() => lastStatus && setStatus('st-token', tokenLabel(lastStatus.toke
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'session' && changes[STATUS_KEY]) renderStatus(changes[STATUS_KEY].newValue);
+  if (area === 'session' && changes[IDIS_KEY]) renderIdisJob(changes[IDIS_KEY].newValue);
   if (area === 'local' && changes.enabled) renderToggle(changes.enabled.newValue ?? DEFAULTS.enabled);
 });
 
 const initial = await loadSettings();
 renderToggle(initial.enabled);
 renderStatus((await chrome.storage.session.get(STATUS_KEY))[STATUS_KEY]);
+
+// ---- IDIS の NVR の録画 (0.5.8〜) ------------------------------------------------
+// 一覧 → 日を選ぶ → 時 × カメラの表 (録画のある枠を押すとその 1 時間を開始・終了に入れる) → 取り出し。
+// 取り出しは background が host に頼み、途中経過と結果は storage.session の IDIS_KEY に来る
+
+const idis = (action, extra = {}) => chrome.runtime.sendMessage({ type: 'idis', action, ...extra });
+let idisLabels = Array.from({ length: 8 }, (_, i) => `CH${i + 1}`);
+
+function idisNote(id, text, cls = 'note') {
+  const el = $(id);
+  el.textContent = text;
+  el.className = cls;
+}
+
+function fillIdisCams() {
+  const sel = $('idis-cam');
+  const cur = sel.value;
+  sel.replaceChildren(...idisLabels.map((label, i) => new Option(label, String(i))));
+  if (cur) sel.value = cur;
+}
+
+const pad = (n) => String(n).padStart(2, '0');
+
+/** h 時の 1 時間を開始・終了に入れる */
+function setIdisRange(date, h, cam) {
+  $('idis-cam').value = String(cam);
+  $('idis-from').value = `${date}T${pad(h)}:00:00`;
+  $('idis-to').value = h === 23 ? `${date}T23:59:59` : `${date}T${pad(h + 1)}:00:00`;
+}
+
+function renderIdisHours(date, hours) {
+  const table = $('idis-hours');
+  table.replaceChildren();
+  const cams = [...new Set(hours.flat())].sort((a, b) => a - b);
+  if (!cams.length) {
+    table.hidden = true;
+    idisNote('idis-list-st', `${date} は録画がありません`);
+    return;
+  }
+  const head = table.insertRow();
+  head.append(Object.assign(document.createElement('th'), { textContent: '時' }));
+  for (const c of cams) head.append(Object.assign(document.createElement('th'), { textContent: idisLabels[c] ?? `CH${c + 1}`, title: idisLabels[c] ?? '' }));
+  hours.forEach((list, h) => {
+    if (!list.length) return;
+    const row = table.insertRow();
+    row.append(Object.assign(document.createElement('th'), { textContent: `${pad(h)}時` }));
+    for (const c of cams) {
+      const td = row.insertCell();
+      if (list.includes(c)) {
+        td.className = 'rec';
+        td.textContent = '■';
+        td.title = `${idisLabels[c]} ${pad(h)}:00〜 を選ぶ`;
+        td.addEventListener('click', () => setIdisRange(date, h, c));
+      }
+    }
+  });
+  table.hidden = false;
+  idisNote('idis-list-st', '録画のある枠を押すと、その 1 時間を開始・終了に入れます');
+}
+
+async function loadIdisDay() {
+  const date = $('idis-day').value;
+  if (!date) return;
+  idisNote('idis-list-st', `${date} の時間ごとの録画を読んでいます…`);
+  const r = await idis('list_day', { date });
+  if (!r?.ok) return idisNote('idis-list-st', r?.error ?? '読めませんでした', 'warn');
+  idisLabels = r.cameras;
+  fillIdisCams();
+  renderIdisHours(r.date, r.hours);
+}
+
+$('idis-list').addEventListener('click', async () => {
+  idisNote('idis-list-st', 'NVR から録画のある日を読んでいます…');
+  const r = await idis('list');
+  if (!r?.ok) return idisNote('idis-list-st', r?.error ?? '読めませんでした', 'warn');
+  idisLabels = r.cameras;
+  fillIdisCams();
+  const sel = $('idis-day');
+  const days = [...r.days].reverse(); // 新しい日から
+  sel.replaceChildren(...days.map((d) => new Option(`${d.date} (${d.cams.map((c) => `CH${c + 1}`).join(' ')})`, d.date)));
+  sel.hidden = !days.length;
+  if (!days.length) return idisNote('idis-list-st', '録画がありません');
+  await loadIdisDay();
+});
+$('idis-day').addEventListener('change', loadIdisDay);
+
+$('idis-fetch').addEventListener('click', async () => {
+  const r = await idis('fetch', { cam: Number($('idis-cam').value), from: $('idis-from').value, to: $('idis-to').value });
+  if (!r?.ok) idisNote('idis-fetch-st', r?.error ?? '始められませんでした', 'warn');
+});
+$('idis-cancel').addEventListener('click', () => idis('cancel'));
+
+const mb = (b) => `${((b ?? 0) / 1e6).toFixed(1)} MB`;
+
+function renderIdisJob(job) {
+  const running = job?.state === 'running';
+  $('idis-fetch').disabled = running;
+  $('idis-cancel').hidden = !running;
+  if (!job) return idisNote('idis-fetch-st', '');
+  const what = `${idisLabels[job.cam] ?? `CH${job.cam + 1}`} ${job.from.replace('T', ' ')} 〜 ${job.to.replace('T', ' ')}`;
+  if (running) {
+    const at = job.time ? `${job.time} まで ` : '';
+    return idisNote('idis-fetch-st', `取り出し中: ${what} … ${at}${job.frames ?? 0} フレーム ${mb(job.bytes)}`, '');
+  }
+  if (job.state === 'done') {
+    const size = job.width ? ` ${job.width}x${job.height}` : '';
+    const gaps = job.gaps ? `、途切れ ${job.gaps} か所` : '';
+    return idisNote('idis-fetch-st', `保存しました: ${job.path}\n(${job.first} 〜 ${job.last}${size}、${job.frames} フレーム${gaps}、${mb(job.bytes)})`, 'ok');
+  }
+  idisNote('idis-fetch-st', `失敗: ${what}: ${job.message}`, 'warn');
+}
+
+// Windows 7 (Chrome 109。サイドパネルが無くポップアップで出る) には IDIS の録画を出さない (32 ビットの host にも入っていない)
+$('idis').hidden = !chrome.sidePanel;
+fillIdisCams();
+renderIdisJob((await chrome.storage.session.get(IDIS_KEY))[IDIS_KEY]);

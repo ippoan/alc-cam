@@ -45,9 +45,29 @@ pub enum In {
         viewer_id: String,
         pointer: Value,
     },
+    /// IDIS の NVR の録画のある日 (0.5.8〜)。`id` は拡張が付ける要求の印で、答え (`idis_days` / `idis_error`) に付けて返す。
+    /// 接続先と資格情報は host の `idis.json` (拡張は持たない)。config は要らない
+    IdisList { id: String },
+    /// その日 (`YYYY-MM-DD`) の 0〜23 時ごとの録画のあるカメラ → `idis_hours`
+    IdisListDay { id: String, date: String },
+    /// カメラ `cam` (0 始まり = CH1) の `from`〜`to` (`YYYY-MM-DD HH:MM[:SS]`、NVR の時計) を MP4 にして host の PC に保存する。
+    /// 途中は `idis_progress`、終わりは `idis_done` (保存したパス) か `idis_error`
+    IdisFetch { id: String, cam: u32, from: String, to: String },
+    /// 取り出しを止める (書きかけは消す。`idis_error` で「取り消しました」)
+    IdisCancel { id: String },
+}
+
+/// 録画のある 1 日 (`idis_days`)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IdisDay {
+    pub date: String,
+    /// 録画のあるカメラ (0 始まり)
+    pub cams: Vec<u32>,
 }
 
 /// host → 拡張
+// Windows 7 向けの host は idis_* の答えを作らない (`idis_off.rs`)
+#[cfg_attr(target_vendor = "win7", allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Out {
@@ -75,6 +95,26 @@ pub enum Out {
     /// 自己更新で exe を入れ替えたので、見る人が居ない今のうちに終わる (TEARDOWN してから)。
     /// 拡張は待たずに起動し直す (0.4.6〜。古い拡張は知らない type を捨て、port が切れたのを見て起動し直す)
     Restart { message: String },
+    /// `idis_list` の答え。`cameras` はカメラ 0〜7 の表示名 (`CH1 構内１` / `CH2`)
+    IdisDays { id: String, cameras: Vec<String>, days: Vec<IdisDay> },
+    /// `idis_list_day` の答え。`hours[h]` は h 時に録画のあるカメラ (その日に録画が無ければ空の配列)
+    IdisHours { id: String, date: String, cameras: Vec<String>, hours: Vec<Vec<u32>> },
+    /// 取り出しの途中 (約 1 秒分ごと)。`time` は書いた最後のフレームの時刻
+    IdisProgress { id: String, time: String, frames: u64, bytes: u64 },
+    /// 取り出しの終わり。`path` は host の PC に置いた MP4。`first`/`last` は実際に入った時間帯
+    IdisDone {
+        id: String,
+        path: String,
+        name: String,
+        width: u32,
+        height: u32,
+        first: String,
+        last: String,
+        frames: u64,
+        gaps: u32,
+        bytes: u64,
+    },
+    IdisError { id: String, message: String },
 }
 
 /// 1 通読む。stdin が閉じたら `Ok(None)` (= 拡張が閉じた。host は TEARDOWN して終わる)
@@ -120,6 +160,8 @@ mod tests {
         data.extend(frame(r#"{"type":"update_check"}"#));
         data.extend(frame(r#"{"type":"pointer","viewer_id":"admin-1","pointer":{"t":"move","x":0.5,"y":0.25}}"#));
         data.extend(frame(r#"{"type":"pointer","pointer":{"t":"hide"}}"#));
+        data.extend(frame(r#"{"type":"idis_fetch","id":"f1","cam":0,"from":"2026-12-10 12:00:00","to":"2026-12-10T12:05"}"#));
+        data.extend(frame(r#"{"type":"idis_cancel","id":"f1"}"#));
         data.extend(frame(r#"{"type":"nope"}"#));
         let mut r = data.as_slice();
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into() })));
@@ -131,6 +173,11 @@ mod tests {
         let pointer = serde_json::json!({"t":"move","x":0.5,"y":0.25});
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Pointer { viewer_id: "admin-1".into(), pointer })));
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Pointer { viewer_id: String::new(), pointer: serde_json::json!({"t":"hide"}) })));
+        assert_eq!(
+            read(&mut r).unwrap(),
+            Some(Ok(In::IdisFetch { id: "f1".into(), cam: 0, from: "2026-12-10 12:00:00".into(), to: "2026-12-10T12:05".into() }))
+        );
+        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::IdisCancel { id: "f1".into() })));
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert_eq!(read(&mut r).unwrap(), None);
     }
@@ -151,5 +198,10 @@ mod tests {
         let mut out = Vec::new();
         write(&mut out, &Out::Peer { viewer_id: "v1".into(), ok: false, message: "x".into(), closed: true }).unwrap();
         assert_eq!(&out[4..], br#"{"type":"peer","viewer_id":"v1","ok":false,"message":"x","closed":true}"#);
+
+        let mut out = Vec::new();
+        let days = vec![IdisDay { date: "2026-12-10".into(), cams: vec![0, 2] }];
+        write(&mut out, &Out::IdisDays { id: "l1".into(), cameras: vec!["CH1".into()], days }).unwrap();
+        assert_eq!(&out[4..], br#"{"type":"idis_days","id":"l1","cameras":["CH1"],"days":[{"date":"2026-12-10","cams":[0,2]}]}"#);
     }
 }

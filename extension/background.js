@@ -39,6 +39,9 @@
 // 渡してくる。配信中の host があればそこへ stdin の pointer で、無ければ (カメラの無い PC・停止中) ポインタのためだけに host を
 // 起動して渡し、最後の 1 通から POINTER_IDLE_MS で切る。カーソルを動かし押すのは host (Windows)。docs/extension-messages.md
 //
+// IDIS の NVR の録画 (0.5.8〜): パネルの「IDIS 録画の取り出し」から {type:'idis', action} が来る。このためだけに host を起動し
+// (カメラの host とは別)、一覧と取り出しを頼む。接続先と資格情報は host の idis.json にだけある。lib/idis.js
+//
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
 // 配信中なら動いている host へ、そうでなければ (停止・待機・担当カメラ待ち) 確認のためだけに起動し、答えが来たら切る。
 // host は自分の exe と、この拡張のフォルダ (%LOCALAPPDATA%\alc-cam\extension、見る人が居ない時だけ) を Release の版に入れ替える。
@@ -46,6 +49,7 @@
 // 拡張はディスクの manifest.json の版が動いている版と違えば chrome.runtime.reload() で読み込み直す。
 
 import { HOST_NAME, Host } from './lib/host.js';
+import { idisInit, idisRequest } from './lib/idis.js';
 import { CamRoom } from './lib/signaling.js';
 import { CONTROL_ACTIONS, fetchMine, fromPwa, parsePointerMessage, parseTokenMessage, redactRtsp, rtspUrl, tokenSub } from './lib/config.js';
 import { LEGACY_KEYS, LEGACY_PASSWORD_KEY, PASSWORDS_KEY, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
@@ -675,9 +679,17 @@ chrome.alarms.onAlarm.addListener((a) => {
 reloadIfUpdatedOnDisk();
   if (a.name === UPDATE_ALARM || a.name === UPDATE_RETRY_ALARM) checkHostUpdate();
 });
-chrome.runtime.onMessage.addListener((msg) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'update_check') checkHostUpdate();
+  // パネル (この拡張のページ) からだけ。答えは非同期
+  if (msg?.type === 'idis' && sender.id === chrome.runtime.id && !sender.tab) {
+    idisRequest(msg)
+      .then(sendResponse)
+      .catch((e) => sendResponse({ ok: false, error: e.message }));
+    return true;
+  }
 });
+idisInit().catch((e) => console.error('idisInit', e));
 // local = 担当カメラの写し・「停止」。session (状態・パスワード) は見ない (パスワードは refreshConfig が resync する)
 chrome.storage.onChanged.addListener((changes, area) => area === 'local' && resync());
 

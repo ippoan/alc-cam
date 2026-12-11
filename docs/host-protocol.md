@@ -26,6 +26,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `sdp_answer` | `viewer_id`, `sdp` | cam-room から answer が来た時 |
 | `ice_candidate` | `viewer_id`, `candidate` (RTCIceCandidateInit) | 見る側が trickle で送ってきた時 (任意。読めなければ捨てる) |
 | `pointer` | `viewer_id`, `pointer` (`{t, x, y}`) | 拠点 PC の画面共有を見ている管理者のマウス (0.5.2〜)。拡張の `cam_pointer` から。この PC の本物のカーソルを動かし、click で左クリックする (0.5.3〜。下の「画面共有のマウス」)。カメラの host が無ければ拡張がこれだけのために起動する (`config` は送らない) |
+| `idis_list` / `idis_list_day` / `idis_fetch` / `idis_cancel` | `id` ほか | IDIS の NVR の録画 (0.5.8〜)。下の「IDIS の NVR の録画」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `update_check` | — | 6 時間ごととパネルの「今すぐ確認」。配信中は動いている host へ。host が動いていなければ (停止・待機・担当カメラ待ち) 拡張はこれだけのために起動し (`config` は送らない = RTSP は張らない)、`update` の答えが来たら切る |
 
 知らない `viewer_id` の `sdp_answer` / `ice_candidate` は無視して `log` を返す。上限を超える `start` は断って `peer` (`closed: true`) を返す (0.4.6 までは `log`)。
@@ -39,6 +40,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `camera` | `ok`, `message` | カメラ (RTSP は 1 本) の状態 (受信中 / 再接続待ち / 前の host の終わり待ち)。文言に資格情報・宛先は入れない |
 | `peer` | `viewer_id`, `ok`, `message`, `closed` | その見る人との接続の状態 (STUN で確認中 (0.4.8〜) / answer 待ち / 接続 (P2P) / 失敗 / 離れた)。`closed: true` (0.4.7〜) は host がその人の PeerConnection を畳んだ (切れた・見る側が閉じた・繋がらなかった・answer が来なかった・上限で断った・`stop`)。拡張は見る人の一覧から外す (cam-room の `peer_left` が来ないまま切れた人を「見る人」に数え続けないため。同じ人が入り直せば `peer_joined` でまた足す)。古い拡張は `closed` を見ない |
 | `log` | `message` | 診断用 |
+| `idis_days` / `idis_hours` / `idis_progress` / `idis_done` / `idis_error` | `id` ほか | IDIS の NVR の録画の答え (0.5.8〜)。下の「IDIS の NVR の録画」 |
 | `restart` | `message` | (0.4.6〜) 自己更新で exe を入れ替えたので、見る人が居ない今のうちに TEARDOWN して終わる。拡張は待たずに起動し直す (古い拡張は知らない type を捨て、落ちたものとして 1 秒後に起動し直す) |
 | `update` | `state`, `current`, `latest`, `message`, `extension_deferred`, `extension_on_idle`, `extension_installed` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は見る人が居ないときに `restart` して新しい exe で起動し直す、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた。`extension_on_idle` (0.4.9〜): その拡張は host が見る人 0 人になった巡で自分から入れるので、拡張は 2 分後の確認し直しを予約しない (`false` か無い = 0.4.8 までの host。拡張は 2 分後に確認し直す)。`extension_installed` (0.4.9〜): この確認で拡張のフォルダを入れ替えた。拡張は見る人が居ても読み込み直す (host が見る人 0 人を確かめたか、見る側の強制) |
 
@@ -286,3 +288,35 @@ e2e の偽カメラ (`test/fake-rtsp.mjs` / `test/fake-cgi.mjs`) は AAC 32kHz �
 | `<viewer_id>: 左クリック (x=… y=…)` | click |
 | `カーソルは同じ PC の他の host が動かしているので、この host は動かしません` | 印が取れなかった (取れるまで繰り返さない) |
 | `カーソルを動かすのは Windows だけです (この OS ではログだけ)` | Windows 以外で最初に動かそうとした |
+
+## IDIS の NVR の録画 (0.5.8〜。`host/src/idis.rs`、プロトコルは `crates/cam-idis`)
+
+拠点の IDIS の NVR (DirectIP、TCP 8016、平文) から、録画のある日・時間の一覧を読み、指定したカメラと時間帯を MP4 にして
+**host の PC に保存する**。映像は native messaging では送らない (1 通 1MB の上限)。拡張はパネルの「IDIS 録画の取り出し」から、
+カメラの host とは別に、このためだけに host を起動する (`extension/lib/idis.js`。用が済んで 60 秒で切る)。
+Windows 7 向けの 32 ビット host (`i686-win7-windows-msvc`) には入れない (`host/src/idis_off.rs` が `idis_error` で断る。
+パネルもサイドパネルの無い Chrome では欄を出さない)。
+
+**接続先・ユーザー名・パスワードは host の設定ファイルにだけ置き、拡張には渡さない**: exe の隣の `idis.json`
+(`%LOCALAPPDATA%\alc-cam\idis.json`)。パスワードは SHA-256 (大文字 16 進 64 桁) で持つ。作り方は
+`alc-cam-host.exe idis-setup <NVR の IP[:8016]> [ユーザー名]` (パスワードは環境変数 `IDIS_PASSWORD` から読む。書いたあとログインを試す)。
+環境変数 `IDIS_NVR` / `IDIS_USER` / `IDIS_PASSWORD` があればファイルより優先する (実機の試験用)。任意で `out_dir` (保存先。既定は
+`%USERPROFILE%\Videos\IDIS`) と `cameras` (カメラ 0, 1, … の表示名) を書ける。
+
+**注意: ログインはパスワードの SHA-256 を平文で送る。8016 番を社内 LAN の外に出さない。**
+
+| 拡張 → host | 中身 | 答え |
+|---|---|---|
+| `idis_list` | `id` | `idis_days` `{id, cameras, days: [{date: "YYYY-MM-DD", cams: [0, 2]}]}` (古い順) |
+| `idis_list_day` | `id`, `date` (`YYYY-MM-DD`) | `idis_hours` `{id, date, cameras, hours}`。`hours[h]` は h 時に録画のあるカメラ (その日に無ければ `[]`) |
+| `idis_fetch` | `id`, `cam` (0 始まり = CH1), `from`, `to` (`YYYY-MM-DD HH:MM[:SS]`、`T` 区切りも可。NVR の時計) | 約 1 秒分ごとに `idis_progress` `{id, time, frames, bytes}`、終わりに `idis_done` `{id, path, name, width, height, first, last, frames, gaps, bytes}` |
+| `idis_cancel` | `id` | 取り出し中の `id` を止める (`idis_error` の「取り消しました」。書きかけは消す) |
+
+失敗はどれも `idis_error` `{id, message}` (設定が無い・繋がらない・ログインできない・録画が無い等)。`cameras` はカメラ 0〜7 の表示名
+(`CH1 構内１` / `CH2`)。要求は host の中で 1 件ずつ (NVR への接続は同時に 1 本、1 件ごとに繋いでログインする)。
+
+取り出しの中身 (`cam_idis::fetch`): 時単位の一覧で `from` 以降の録画のある最初の時刻へ寄せ、Goto と再生 (0xb3) を送ってから、
+フレーム要求 (0xab) を繰り返す (1 回で約 1 秒分の 0xac、最後に 0xad)。最初のキーフレームより前は捨てる。フレームが返らない
+(= 録画の途切れ) ときは 10 秒・20 秒…640 秒ずつ進め、時単位の一覧で録画の無い時間帯を飛ばす。MP4 は再エンコードせず
+(SPS/PPS は avcC へ)、時刻は NVR のミリ秒カウンタの差 (1 秒を超える差は直前の長さ)。書きかけは `.mp4.part` に置き、
+終わったら `.mp4` に rename する (ファイル名は `CH1_20261210-120000_120500.mp4`。同名があれば `_2`…)。
