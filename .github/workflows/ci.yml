@@ -83,7 +83,10 @@ jobs:
             foreach ($e in $errs) { Write-Host "::error file=$f,line=$($e.Extent.StartLineNumber)::$($e.Message)"; $bad++ }
           }
           if ($bad) { exit 1 }
+      # キーに profile を入れる (rust-cache はキーが当たると保存し直さないので、ci と release の出力を別に持つ)
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.PROFILE }}
       # 32 ビット・Windows 7 向け (nightly の build-std) の出力は rust-cache が持たない (std を毎回作り直して 200 秒かかっていた)。
       # 別に持つ。nightly の版が変われば cargo が作り直すだけ
       - uses: actions/cache@v4
