@@ -155,7 +155,7 @@ pub fn load_config() -> Result<Config, String> {
 }
 
 /// 繋いでログインまで
-fn connect(c: &Config) -> Result<Session<TcpStream>, String> {
+pub(crate) fn connect(c: &Config) -> Result<Session<TcpStream>, String> {
     let addr = c.addr();
     let sa = addr
         .to_socket_addrs()

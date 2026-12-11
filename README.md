@@ -175,7 +175,12 @@ wrangler 4.58 では手元の dev から VPC に繋がらない (preview セッ�
 手元の dev から本物の R2 (`remote = true`) へ 100MB を流すと途中で切れるので、R2 は手元の模擬で確かめる。
 手元のファイルだけで切り出しを試すなら `cargo run -p cam-mp4 --example clip -- 出力 from_ms to_ms start_ms:入力…`。
 
-## IDIS の NVR の録画の取り出し (0.5.8〜)
+## IDIS の NVR の録画の取り出し (0.5.8〜)・再生 (0.5.11〜)
+
+**再生**: 管理者の画面のカメラ一覧で NVR のチャンネル (RTSP の path が `trackID=N`) のカメラを開くと「録画を見る」が出て、
+日と時間を選ぶとその場で録画を見られる (映像は今の WebRTC のまま、その人の分だけ NVR の録画に切り替わる。`docs/host-protocol.md` の「録画の再生」)。
+
+**取り出し**:
 
 拠点の PC のサイドパネルの「IDIS 録画の取り出し」で、録画のある日 → 時間 × カメラの表 → カメラと時間帯を選んで取り出すと、
 host が NVR から H.264 を受けて MP4 (再エンコードなし) にし、その PC に保存する (既定は `%USERPROFILE%\Videos\IDIS`)。

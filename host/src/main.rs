@@ -43,6 +43,16 @@ mod idis;
 #[cfg(target_vendor = "win7")]
 #[path = "idis_off.rs"]
 mod idis;
+// 見る側からこのカメラ (IDIS の NVR のチャンネル) の録画を再生する (0.5.11〜。Windows 7 向けには無し)
+#[cfg(not(target_vendor = "win7"))]
+mod rec;
+#[cfg(target_vendor = "win7")]
+#[path = "rec_off.rs"]
+mod rec;
+// 録画の再生のテストが使う偽の NVR (cam-idis のテストと同じもの)
+#[cfg(all(test, not(target_vendor = "win7")))]
+#[path = "../../crates/cam-idis/tests/fake/mod.rs"]
+mod fake_nvr;
 mod lock;
 mod native;
 mod peer;
@@ -138,6 +148,8 @@ fn main() {
     let mut pointer = pointer::Pointer::default();
     // IDIS の NVR の録画 (最初の idis_* で起動する。1 件ずつ別スレッド)
     let mut idis: Option<idis::Idis> = None;
+    // このカメラの録画の再生 (NVR のチャンネルのときだけ。config で決まる)
+    let mut rec: Option<rec::Rec> = None;
 
     loop {
         // 話す人の入れ替わり (この巡で起きたもの)。最後に全員へ知らせ、カメラのスピーカーを開け閉めする
@@ -176,6 +188,7 @@ fn main() {
                     hub.camera_lost();
                     downlink = None;
                 }
+                rec = rec::Rec::new(&rtsp_url);
                 config = Some((rtsp_url, stun));
             }
             Some(Ok(In::Start { viewer_id })) => match &config {
@@ -185,7 +198,7 @@ fn main() {
                     out(Out::Peer { viewer_id, ok: false, message, closed: true })
                 }
                 // STUN は待たない: offer は答えが来た後の step が出す (既に見ている人の映像を止めない)
-                Some((rtsp_url, stun)) => match Viewer::new(&viewer_id, rtsp_url, stun, update_caps.clone()) {
+                Some((rtsp_url, stun)) => match Viewer::new(&viewer_id, rtsp_url, stun, update_caps.clone(), rec.as_ref().map(rec::Rec::caps)) {
                     Ok(v) => {
                         // 同じ viewer_id の入り直しなら前の分は畳まれる (見る側の前の PeerConnection は consent が切れて failed になる。診断に残す)
                         if hub.contains(&viewer_id) {
@@ -344,6 +357,8 @@ fn main() {
         let mut replies = Vec::new();
         // 見る側からの更新の確認 (Some(force))。1 巡に何通来ても 1 回、どれかが force なら force
         let mut remote_check: Option<bool> = None;
+        // 録画の再生への切り替え (見る人, true = 録画 / false = ライブ)
+        let mut rec_switch: Vec<(String, bool)> = Vec::new();
         for viewer_id in hub.ids() {
             let Some(v) = hub.get_mut(&viewer_id) else { continue };
             // 話している人の声だけをカメラへ。他の人の声は捨てる
@@ -355,6 +370,10 @@ fn main() {
                 // 見る側が caps を取りこぼした (チャネルが遅れて開いた等): その人にだけ送り直す
                 if peer::is_hello(&text) {
                     v.send_caps(&update_caps);
+                    continue;
+                }
+                if let Some(sw) = rec.as_mut().and_then(|r| r.on_text(&viewer_id, &text)) {
+                    rec_switch.extend(sw.map(|on| (viewer_id.clone(), on)));
                     continue;
                 }
                 if let Some(force) = remote::parse_check(&text) {
@@ -371,6 +390,33 @@ fn main() {
                     Some((action, Err(message))) => v.send_ptz(&ptz::reply(&action, false, false, &message)),
                     Some((action, Ok(_))) if ptz.is_none() => v.send_ptz(&ptz::reply(&action, false, true, "首振りは使えません")),
                     Some((_, Ok(cmd))) => replies.extend(ptz_ctl.command(&viewer_id, cmd, now)),
+                }
+            }
+        }
+        // 録画の再生: 切り替え → NVR のフレームと位置をその人へ。終わったらライブに戻す
+        if let Some(r) = rec.as_mut() {
+            for (viewer_id, on) in rec_switch {
+                if !hub.set_rec(&viewer_id, on, now) && on {
+                    r.refuse(&viewer_id);
+                }
+            }
+            r.retain(|id| hub.contains(id));
+            for o in r.poll() {
+                match o {
+                    rec::RecOut::Text { viewer_id, text } => {
+                        if let Some(v) = hub.get_mut(&viewer_id) {
+                            v.send_ptz(&text);
+                        }
+                    }
+                    rec::RecOut::Frame { viewer_id, frame } => {
+                        if let Some((viewer_id, _, message)) = hub.on_rec_frame(&viewer_id, &frame) {
+                            changes.extend(floor.forget(&viewer_id));
+                            out(Out::Peer { viewer_id, ok: false, message, closed: true });
+                        }
+                    }
+                    rec::RecOut::Live { viewer_id } => {
+                        hub.set_rec(&viewer_id, false, now);
+                    }
                 }
             }
         }

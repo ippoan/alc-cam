@@ -72,6 +72,8 @@ pub struct Viewer {
     ptz: Option<ChannelId>,
     /// チャネルが開いたら送る自己更新の `caps` (`remote::caps`)
     update_caps: String,
+    /// 録画の再生の caps (このカメラが IDIS の NVR のチャンネルのときだけ。0.5.11〜)
+    rec_caps: Option<String>,
     /// 見る側から届いた `ptz` の文字列 (main が `take_ptz` で引き取る)
     inbox: Vec<String>,
     buf: Vec<u8>,
@@ -80,7 +82,7 @@ pub struct Viewer {
 impl Viewer {
     /// 見る人を作る。STUN は待たない: 答え (か失敗) を別スレッドから受けた後の [`Viewer::step`] が offer を作り、
     /// `Out::SdpOffer` と `Out::Peer` (answer 待ち) を出す。`rtsp_url` は LAN 側の IP を決めるためだけに使う
-    pub fn new(id: &str, rtsp_url: &str, stun_server: &str, update_caps: String) -> Result<Self, String> {
+    pub fn new(id: &str, rtsp_url: &str, stun_server: &str, update_caps: String, rec_caps: Option<String>) -> Result<Self, String> {
         let stun_addr = resolve(stun_server.trim_start_matches("stun:"));
         let lan_ip = route_ip(rtsp_url, stun_addr).ok_or("LAN のアドレスが分かりません")?;
         let socket = UdpSocket::bind((lan_ip, 0)).map_err(|e| format!("UDP を開けません ({})", e.kind()))?;
@@ -127,6 +129,7 @@ impl Viewer {
             nonblocking: false,
             ptz: None,
             update_caps,
+            rec_caps,
             inbox: Vec::new(),
             buf: vec![0u8; 2000],
         })
@@ -334,10 +337,13 @@ impl Viewer {
         std::mem::take(&mut self.inbox)
     }
 
-    /// `caps` 3 通 (首振り・通話・自己更新) を送る。チャネルが開いた時と `hello` を受けた時
+    /// `caps` 3 通 (首振り・通話・自己更新) と、NVR のチャンネルなら録画の再生の 1 通を送る。チャネルが開いた時と `hello` を受けた時
     pub fn send_caps(&mut self, update_caps: &str) {
         for text in caps(update_caps) {
             self.send_ptz(&text);
+        }
+        if let Some(rec) = self.rec_caps.clone() {
+            self.send_ptz(&rec);
         }
     }
 
@@ -494,7 +500,7 @@ mod tests {
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
         let server = silent.local_addr().unwrap().to_string();
         let t = Instant::now();
-        let mut v = Viewer::new("v1", "rtsp://127.0.0.1:554/stream2", &server, String::new()).unwrap();
+        let mut v = Viewer::new("v1", "rtsp://127.0.0.1:554/stream2", &server, String::new(), None).unwrap();
         assert!(t.elapsed() < Duration::from_millis(200), "new が止まった: {:?}", t.elapsed());
         assert!(v.is_gathering());
         // answer は offer の前には受けない
@@ -528,7 +534,7 @@ mod tests {
             r.extend_from_slice(&ip.to_be_bytes());
             let _ = server.send_to(&r, from);
         });
-        let mut v = Viewer::new("v1", "rtsp://127.0.0.1:554/stream2", &addr, String::new()).unwrap();
+        let mut v = Viewer::new("v1", "rtsp://127.0.0.1:554/stream2", &addr, String::new(), None).unwrap();
         let local = v.local.port();
         let sdp = offer_of(&mut v);
         let srflx: Vec<&str> = candidates(&sdp).into_iter().filter(|c| c.contains("typ srflx")).collect();
@@ -542,7 +548,7 @@ mod tests {
         crypto();
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
         let server = silent.local_addr().unwrap().to_string();
-        let mut v = Viewer::new("v1", "rtsp://127.0.0.1:554/stream2", &server, String::new()).unwrap();
+        let mut v = Viewer::new("v1", "rtsp://127.0.0.1:554/stream2", &server, String::new(), None).unwrap();
         offer_of(&mut v);
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         let dest = v.local;
