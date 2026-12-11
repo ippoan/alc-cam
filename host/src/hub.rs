@@ -15,6 +15,10 @@
 //!   (Refs ippoan/alc-app#838)。流すときも一気にでなく、見る人ごとに [`PACE_BYTES_PER_SEC`] を超えないよう巡ごとに分ける
 //!   (流している間に来たフレームは後ろに並べる。並べている間にキーフレームが来たら古い分は捨ててそこから)
 //!
+//! - 見る人ごとに映像の元を録画の再生 (IDIS の NVR、0.5.11〜) に切り替えられる ([`Hub::set_rec`])。切り替えた人にはカメラの
+//!   フレームと音を渡さず、[`Hub::on_rec_frame`] のフレームだけを渡す。戻すと GOP から流し直す。どちらの切り替えでも、
+//!   見る人へ書く時刻はその人の前の続きに付け替え ([`Clock`])、次のキーフレームから流す
+//!
 //! I/O を持たない (WebRTC は [`Sink`] の向こう)。
 
 use std::collections::{BTreeMap, VecDeque};
@@ -59,6 +63,10 @@ struct Slot<V> {
     /// キーフレームを渡した (= 以後の差分フレームを渡してよい)
     started: bool,
     phase: Phase,
+    /// 録画を再生している (カメラのフレームと音を渡さない)
+    rec: bool,
+    /// この人へ書く時刻 (映像の元を切り替えたら前の続きに付け替える)
+    clock: Timeline,
 }
 
 enum Phase {
@@ -179,7 +187,7 @@ impl<V: Sink> Hub<V> {
         if !self.viewers.contains_key(id) && self.viewers.len() >= MAX_VIEWERS {
             return Err(InsertError::Full);
         }
-        self.viewers.insert(id.to_string(), Slot { v, started: false, phase: Phase::Waiting(None) });
+        self.viewers.insert(id.to_string(), Slot { v, started: false, phase: Phase::Waiting(None), rec: false, clock: Timeline::default() });
         Ok(())
     }
 
@@ -230,13 +238,16 @@ impl<V: Sink> Hub<V> {
         }
         let mut failed = Vec::new();
         for (id, slot) in &mut self.viewers {
+            if slot.rec {
+                continue;
+            }
             match &mut slot.phase {
                 // 流し始める時に GOP ごと受け取る
                 Phase::Waiting(_) => {}
                 // 流している途中: 列の後ろへ (順番を崩さない)
                 Phase::Draining(p) => p.push(&f),
                 Phase::Live => {
-                    if let Err(e) = deliver(&mut slot.v, &mut slot.started, &f) {
+                    if let Err(e) = deliver(&mut slot.v, &mut slot.started, &mut slot.clock, &f) {
                         failed.push((id.clone(), e));
                     }
                 }
@@ -247,7 +258,7 @@ impl<V: Sink> Hub<V> {
 
     /// カメラの音 (PCMU 20ms) を、映像を流し始めた全員へ。送れない人は飛ばす (音が出ないだけ)
     pub fn on_audio(&mut self, pcmu: &[u8]) {
-        for slot in self.viewers.values_mut().filter(|s| matches!(s.phase, Phase::Live)) {
+        for slot in self.viewers.values_mut().filter(|s| matches!(s.phase, Phase::Live) && !s.rec) {
             let _ = slot.v.write_audio(pcmu);
         }
     }
@@ -283,7 +294,7 @@ impl<V: Sink> Hub<V> {
             while p.credit > 0 {
                 let Some(f) = p.queue.pop_front() else { break };
                 p.credit = p.credit.saturating_sub(f.data.len() as u64);
-                if let Err(e) = deliver(&mut slot.v, &mut slot.started, &f) {
+                if let Err(e) = deliver(&mut slot.v, &mut slot.started, &mut slot.clock, &f) {
                     failed.push((id.clone(), e));
                     break;
                 }
@@ -296,6 +307,27 @@ impl<V: Sink> Hub<V> {
         out
     }
 
+    /// 見る人 `id` の映像を録画の再生に切り替える (`on`) / カメラに戻す。繋がって流し始めた人だけ (それ以外は false)。
+    /// 戻すときは今の GOP から流し直す。どちらも次のキーフレームから、時刻は前の続きで
+    pub fn set_rec(&mut self, id: &str, on: bool, now: Instant) -> bool {
+        let Some(slot) = self.viewers.get_mut(id) else { return false };
+        if matches!(slot.phase, Phase::Waiting(_)) {
+            return false;
+        }
+        slot.rec = on;
+        slot.started = false;
+        slot.clock.rebase = true;
+        slot.phase = if on { Phase::Live } else { Phase::Draining(Pacer::new(self.gop.iter().cloned().collect(), now)) };
+        true
+    }
+
+    /// 録画を再生している人へ 1 フレーム。再生していない人には渡さない。送れなければその人を外して返す
+    pub fn on_rec_frame(&mut self, id: &str, f: &Frame) -> Option<(String, V, String)> {
+        let slot = self.viewers.get_mut(id).filter(|s| s.rec)?;
+        let e = deliver(&mut slot.v, &mut slot.started, &mut slot.clock, f).err()?;
+        self.take_failed(vec![(id.to_string(), e)]).pop()
+    }
+
     fn take_failed(&mut self, failed: Vec<(String, String)>) -> Vec<(String, V, String)> {
         failed
             .into_iter()
@@ -304,11 +336,12 @@ impl<V: Sink> Hub<V> {
     }
 }
 
-fn deliver<V: Sink>(v: &mut V, started: &mut bool, f: &Frame) -> Result<(), String> {
+fn deliver<V: Sink>(v: &mut V, started: &mut bool, clock: &mut Timeline, f: &Frame) -> Result<(), String> {
     if !*started && !f.key {
         return Ok(());
     }
-    v.write(f)?;
+    let out = Frame { ts: clock.map(f.ts), ..f.clone() };
+    v.write(&out)?;
     *started = true;
     Ok(())
 }
@@ -615,5 +648,47 @@ mod tests {
         hub.insert("b", Fake::default()).unwrap();
         connect(&mut hub, "b");
         assert!(hub.get_mut("b").unwrap().got.is_empty());
+    }
+
+    #[test]
+    fn rec_switches_one_viewer_and_keeps_time_moving_forward() {
+        let t0 = Instant::now();
+        let mut hub = Hub::default();
+        for id in ["a", "b"] {
+            hub.insert(id, Fake::default()).unwrap();
+        }
+        // 繋がる前は切り替えない
+        assert!(!hub.set_rec("a", true, t0));
+        hub.on_frame(frame(100, true));
+        connect(&mut hub, "a");
+        connect(&mut hub, "b");
+        assert!(hub.set_rec("a", true, t0));
+        assert!(!hub.set_rec("x", true, t0));
+        // カメラのフレームと音は b だけへ。録画のフレームは a だけへ (キーフレームから。時刻は a の前の続き)
+        hub.on_frame(frame(200, false));
+        hub.on_audio(&[0; 160]);
+        assert!(hub.on_rec_frame("a", &frame(5_000, false)).is_none());
+        assert!(hub.on_rec_frame("a", &frame(5_090, true)).is_none());
+        assert!(hub.on_rec_frame("a", &frame(5_180, false)).is_none());
+        assert!(hub.on_rec_frame("b", &frame(9, true)).is_none());
+        assert_eq!(hub.get_mut("a").unwrap().got, [100, 100 + REBASE_STEP, 100 + REBASE_STEP + 90]);
+        assert_eq!(hub.get_mut("a").unwrap().audio, 0);
+        assert_eq!(hub.get_mut("b").unwrap().got, [100, 200]);
+        assert_eq!(hub.get_mut("b").unwrap().audio, 1);
+
+        // カメラに戻す: 今の GOP から流し直し、時刻は a の前の続き
+        assert!(hub.set_rec("a", false, t0));
+        assert!(hub.flush_connected(t0).failed.is_empty());
+        let last = 100 + REBASE_STEP + 90;
+        assert_eq!(hub.get_mut("a").unwrap().got[3..], [last + REBASE_STEP, last + REBASE_STEP + 100]);
+        hub.on_frame(frame(300, false));
+        assert_eq!(*hub.get_mut("a").unwrap().got.last().unwrap(), last + REBASE_STEP + 200);
+
+        // 録画のフレームを送れなかった人は外す
+        assert!(hub.set_rec("b", true, t0));
+        hub.get_mut("b").unwrap().fail = true;
+        let (id, _, e) = hub.on_rec_frame("b", &frame(1, true)).unwrap();
+        assert_eq!((id.as_str(), e.as_str()), ("b", "boom"));
+        assert!(!hub.contains("b"));
     }
 }
