@@ -229,12 +229,14 @@ fn main() {
                     out(Out::Log { message })
                 });
             }
-            Some(Ok(In::IdisList { id })) => idis.get_or_insert_with(idis::Idis::start).send(idis::Job::List { id }),
-            Some(Ok(In::IdisListDay { id, date })) => {
-                idis.get_or_insert_with(idis::Idis::start).send(idis::Job::ListDay { id, date })
+            Some(Ok(In::IdisList { id, nvr, names })) => {
+                idis.get_or_insert_with(idis::Idis::start).send(idis::Job::List { id }, nvr, names)
             }
-            Some(Ok(In::IdisFetch { id, cam, from, to })) => {
-                idis.get_or_insert_with(idis::Idis::start).send(idis::Job::Fetch { id, cam, from, to })
+            Some(Ok(In::IdisListDay { id, date, nvr, names })) => {
+                idis.get_or_insert_with(idis::Idis::start).send(idis::Job::ListDay { id, date }, nvr, names)
+            }
+            Some(Ok(In::IdisFetch { id, cam, from, to, nvr, names })) => {
+                idis.get_or_insert_with(idis::Idis::start).send(idis::Job::Fetch { id, cam, from, to }, nvr, names)
             }
             Some(Ok(In::IdisCancel { id })) => {
                 if let Some(i) = &idis {

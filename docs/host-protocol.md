@@ -297,7 +297,11 @@ e2e の偽カメラ (`test/fake-rtsp.mjs` / `test/fake-cgi.mjs`) は AAC 32kHz �
 Windows 7 向けの 32 ビット host (`i686-win7-windows-msvc`) には入れない (`host/src/idis_off.rs` が `idis_error` で断る。
 パネルもサイドパネルの無い Chrome では欄を出さない)。
 
-**接続先・ユーザー名・パスワードは host の設定ファイルにだけ置き、拡張には渡さない**: exe の隣の `idis.json`
+**接続先・ユーザー名・パスワード** (0.5.10〜): 拡張が、担当カメラのうち NVR のチャンネル (RTSP の path が `trackID=N`。
+録画の画面で NVR の IP と `trackID=N` で登録したカメラ) の RTSP の host・ユーザー名・パスワードを要求の `nvr` `{host, user, password}` に、
+そのチャンネルの名前を `names` (CH1〜CH8 の順) に付ける (`extension/lib/idis.js` の `nvrFromCameras`。DirectIP は RTSP と同じアカウント、
+port は 8016)。host はそれで繋ぐ (パスワードは SHA-256 にしてから送る。ログに出さない)。担当に NVR のチャンネルが無い PC では付けず、
+host は次の設定ファイルを使う: exe の隣の `idis.json`
 (`%LOCALAPPDATA%\alc-cam\idis.json`)。パスワードは SHA-256 (大文字 16 進 64 桁) で持つ。作り方は
 `alc-cam-host.exe idis-setup <NVR の IP[:8016]> [ユーザー名]` (パスワードは環境変数 `IDIS_PASSWORD` から読む。書いたあとログインを試す)。
 環境変数 `IDIS_NVR` / `IDIS_USER` / `IDIS_PASSWORD` があればファイルより優先する (実機の試験用)。任意で `out_dir` (保存先。既定は
@@ -307,9 +311,9 @@ Windows 7 向けの 32 ビット host (`i686-win7-windows-msvc`) には入れな
 
 | 拡張 → host | 中身 | 答え |
 |---|---|---|
-| `idis_list` | `id` | `idis_days` `{id, cameras, days: [{date: "YYYY-MM-DD", cams: [0, 2]}]}` (古い順) |
-| `idis_list_day` | `id`, `date` (`YYYY-MM-DD`) | `idis_hours` `{id, date, cameras, hours}`。`hours[h]` は h 時に録画のあるカメラ (その日に無ければ `[]`) |
-| `idis_fetch` | `id`, `cam` (0 始まり = CH1), `from`, `to` (`YYYY-MM-DD HH:MM[:SS]`、`T` 区切りも可。NVR の時計) | 約 1 秒分ごとに `idis_progress` `{id, time, frames, bytes}`、終わりに `idis_done` `{id, path, name, width, height, first, last, frames, gaps, bytes}` |
+| `idis_list` | `id`, (`nvr`, `names`) | `idis_days` `{id, cameras, days: [{date: "YYYY-MM-DD", cams: [0, 2]}]}` (古い順) |
+| `idis_list_day` | `id`, `date` (`YYYY-MM-DD`), (`nvr`, `names`) | `idis_hours` `{id, date, cameras, hours}`。`hours[h]` は h 時に録画のあるカメラ (その日に無ければ `[]`) |
+| `idis_fetch` | `id`, `cam` (0 始まり = CH1), `from`, `to`, (`nvr`, `names`) (`YYYY-MM-DD HH:MM[:SS]`、`T` 区切りも可。NVR の時計) | 約 1 秒分ごとに `idis_progress` `{id, time, frames, bytes}`、終わりに `idis_done` `{id, path, name, width, height, first, last, frames, gaps, bytes}` |
 | `idis_cancel` | `id` | 取り出し中の `id` を止める (`idis_error` の「取り消しました」。書きかけは消す) |
 
 失敗はどれも `idis_error` `{id, message}` (設定が無い・繋がらない・ログインできない・録画が無い等)。`cameras` はカメラ 0〜7 の表示名

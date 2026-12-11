@@ -25,8 +25,8 @@
   <!-- IDIS の NVR の録画 (0.5.8〜)。panel.js → background (lib/idis.js) → host -->
   <section id="idis">
     <h2>IDIS 録画の取り出し</h2>
-    <p class="note">NVR の接続先とパスワードは、この PC の host の設定 (idis.json) にあります。
-      取り出した MP4 もこの PC に保存します。時刻は NVR の時計です。</p>
+    <p class="note">録画機 (NVR) の接続先とパスワードは、担当カメラのうち録画機のチャンネルの設定 (録画の画面で登録した RTSP) を使います
+      (無ければこの PC の host の設定 idis.json)。取り出した MP4 はこの PC に保存します。時刻は録画機の時計です。</p>
     <div class="row">
       <button id="idis-list" class="small" type="button">録画のある日を読む</button>
       <select id="idis-day" hidden></select>

@@ -46,15 +46,58 @@ pub enum In {
         pointer: Value,
     },
     /// IDIS の NVR の録画のある日 (0.5.8〜)。`id` は拡張が付ける要求の印で、答え (`idis_days` / `idis_error`) に付けて返す。
-    /// 接続先と資格情報は host の `idis.json` (拡張は持たない)。config は要らない
-    IdisList { id: String },
+    /// 接続先と資格情報は `nvr` (0.5.10〜。拡張が担当カメラの NVR のチャンネルの RTSP の設定から作る) か、無ければ host の
+    /// `idis.json`。`names` はカメラ 0, 1, … の表示名 (担当カメラの名前。無ければ idis.json の cameras)。config は要らない
+    IdisList {
+        id: String,
+        #[serde(default)]
+        nvr: Option<IdisNvr>,
+        #[serde(default)]
+        names: Vec<String>,
+    },
     /// その日 (`YYYY-MM-DD`) の 0〜23 時ごとの録画のあるカメラ → `idis_hours`
-    IdisListDay { id: String, date: String },
+    IdisListDay {
+        id: String,
+        date: String,
+        #[serde(default)]
+        nvr: Option<IdisNvr>,
+        #[serde(default)]
+        names: Vec<String>,
+    },
     /// カメラ `cam` (0 始まり = CH1) の `from`〜`to` (`YYYY-MM-DD HH:MM[:SS]`、NVR の時計) を MP4 にして host の PC に保存する。
     /// 途中は `idis_progress`、終わりは `idis_done` (保存したパス) か `idis_error`
-    IdisFetch { id: String, cam: u32, from: String, to: String },
+    IdisFetch {
+        id: String,
+        cam: u32,
+        from: String,
+        to: String,
+        #[serde(default)]
+        nvr: Option<IdisNvr>,
+        #[serde(default)]
+        names: Vec<String>,
+    },
     /// 取り出しを止める (書きかけは消す。`idis_error` で「取り消しました」)
     IdisCancel { id: String },
+}
+
+/// 拡張が渡す NVR の接続先 (0.5.10〜)。担当カメラの NVR のチャンネルの RTSP と同じ host・ユーザー名・パスワード
+/// (DirectIP は RTSP と同じアカウント)。port は DirectIP の 8016 (無ければ)
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct IdisNvr {
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+/// パスワードをログに出さない
+impl std::fmt::Debug for IdisNvr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdisNvr").field("host", &self.host).field("port", &self.port).field("user", &self.user).finish_non_exhaustive()
+    }
 }
 
 /// 録画のある 1 日 (`idis_days`)
@@ -162,6 +205,7 @@ mod tests {
         data.extend(frame(r#"{"type":"pointer","pointer":{"t":"hide"}}"#));
         data.extend(frame(r#"{"type":"idis_fetch","id":"f1","cam":0,"from":"2026-12-10 12:00:00","to":"2026-12-10T12:05"}"#));
         data.extend(frame(r#"{"type":"idis_cancel","id":"f1"}"#));
+        data.extend(frame(r#"{"type":"idis_list","id":"l1","nvr":{"host":"nvr.local","user":"admin","password":"p"},"names":["構内１"]}"#));
         data.extend(frame(r#"{"type":"nope"}"#));
         let mut r = data.as_slice();
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into() })));
@@ -175,9 +219,19 @@ mod tests {
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Pointer { viewer_id: String::new(), pointer: serde_json::json!({"t":"hide"}) })));
         assert_eq!(
             read(&mut r).unwrap(),
-            Some(Ok(In::IdisFetch { id: "f1".into(), cam: 0, from: "2026-12-10 12:00:00".into(), to: "2026-12-10T12:05".into() }))
+            Some(Ok(In::IdisFetch {
+                id: "f1".into(),
+                cam: 0,
+                from: "2026-12-10 12:00:00".into(),
+                to: "2026-12-10T12:05".into(),
+                nvr: None,
+                names: vec![]
+            }))
         );
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::IdisCancel { id: "f1".into() })));
+        let nvr = IdisNvr { host: "nvr.local".into(), port: None, user: "admin".into(), password: "p".into() };
+        assert!(!format!("{nvr:?}").contains("\"p\""), "パスワードを Debug に出さない");
+        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::IdisList { id: "l1".into(), nvr: Some(nvr), names: vec!["構内１".into()] })));
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert_eq!(read(&mut r).unwrap(), None);
     }
