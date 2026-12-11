@@ -14,7 +14,13 @@ const MAX_IN: usize = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum In {
-    Config { rtsp_url: String, stun: String },
+    Config {
+        rtsp_url: String,
+        stun: String,
+        /// 録画の画面のカメラ名 (0.5.15〜。SD のいちばん上のフォルダを選ぶ手がかり。古い拡張は送らない)
+        #[serde(default)]
+        name: String,
+    },
     /// 見る人が入ってきた: その人への offer を作る
     Start {
         #[serde(default)]
@@ -208,7 +214,7 @@ mod tests {
         data.extend(frame(r#"{"type":"idis_list","id":"l1","nvr":{"host":"nvr.local","user":"admin","password":"p"},"names":["構内１"]}"#));
         data.extend(frame(r#"{"type":"nope"}"#));
         let mut r = data.as_slice();
-        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into() })));
+        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into(), name: String::new() })));
         // viewer_id の無い古い拡張は "" (1 人) として読む
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Start { viewer_id: String::new() })));
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Start { viewer_id: "v1".into() })));

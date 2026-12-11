@@ -12,7 +12,7 @@ pub enum RecOut {
 pub struct Rec;
 
 impl Rec {
-    pub fn new(_rtsp_url: &str) -> Option<Rec> {
+    pub fn new(_rtsp_url: &str, _name: &str) -> Option<Rec> {
         None
     }
     pub fn caps(&self) -> Option<String> {

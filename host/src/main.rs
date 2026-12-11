@@ -180,7 +180,7 @@ fn main() {
         match msg {
             None => {}
             Some(Err(e)) => out(Out::Log { message: format!("読めないメッセージ: {e}") }),
-            Some(Ok(In::Config { rtsp_url, stun })) => {
+            Some(Ok(In::Config { rtsp_url, stun, name })) => {
                 ptz = Ptz::open(&rtsp_url).map_err(|e| out(Out::Log { message: format!("首振りは使えません: {e}") })).ok();
                 ptz_ctl = cam_ptz::Controller::default();
                 // 宛先が変わった (拡張は普通 host を起動し直すが、念のため): 前のカメラは TEARDOWN してから
@@ -191,7 +191,7 @@ fn main() {
                     hub.camera_lost();
                     downlink = None;
                 }
-                rec = rec::Rec::new(&rtsp_url);
+                rec = rec::Rec::new(&rtsp_url, &name);
                 config = Some((rtsp_url, stun));
             }
             Some(Ok(In::Start { viewer_id })) => match &config {

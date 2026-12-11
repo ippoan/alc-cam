@@ -303,10 +303,11 @@ pub struct Rec {
 impl Rec {
     /// このカメラが NVR のチャンネル (RTSP の path が `trackID=N`) なら IDIS、それ以外で資格情報があれば SD
     /// (TS-NS320W 系。SD の一覧が読めたら caps を出す)。資格情報が無ければ None
-    pub fn new(rtsp_url: &str) -> Option<Rec> {
+    /// `name` は録画の画面のカメラ名 (SD のいちばん上のフォルダを選ぶ手がかり。空でもよい)
+    pub fn new(rtsp_url: &str, name: &str) -> Option<Rec> {
         let backend: Arc<dyn Backend> = match target(rtsp_url) {
             Some((config, cam)) => Arc::new(Idis { config, cam }),
-            None => Arc::new(crate::rec_sd::Sd::new(rtsp_url)?.into_backend()),
+            None => Arc::new(crate::rec_sd::Sd::new(rtsp_url, name)?.into_backend()),
         };
         Some(Self::with_backend(backend))
     }
@@ -607,7 +608,7 @@ mod tests {
 
     #[test]
     fn caps_and_live_reply() {
-        let mut r = Rec::new("rtsp://admin:pw@192.0.2.10:554/trackID=2").unwrap();
+        let mut r = Rec::new("rtsp://admin:pw@192.0.2.10:554/trackID=2", "").unwrap();
         assert_eq!(serde_json::from_str::<Value>(&r.caps().unwrap()).unwrap(), json!({"channel":2,"type":"rec","event":"caps"}));
         assert_eq!(r.on_text("v1", r#"{"type":"hello"}"#), None);
         assert_eq!(r.on_text("v1", r#"{"type":"rec","action":"live"}"#), Some(Some(false)));
@@ -662,7 +663,7 @@ mod tests {
 
     #[test]
     fn lists_and_plays_from_the_nvr() {
-        let mut r = Rec::new("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap();
+        let mut r = Rec::new("rtsp://admin:secret@127.0.0.1:554/trackID=1", "").unwrap();
         r.backend = Arc::new(Idis { config: Config { nvr: format!("127.0.0.1:{}", fake_nvr()), ..target("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap().0 }, cam: 0 });
 
         assert_eq!(r.on_text("v1", r#"{"type":"rec","action":"days"}"#), Some(None));
@@ -694,7 +695,7 @@ mod tests {
 
     #[test]
     fn downloads_mp4_over_the_channel_with_backpressure() {
-        let mut r = Rec::new("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap();
+        let mut r = Rec::new("rtsp://admin:secret@127.0.0.1:554/trackID=1", "").unwrap();
         r.backend = Arc::new(Idis { config: Config { nvr: format!("127.0.0.1:{}", fake_nvr()), ..target("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap().0 }, cam: 0 });
         assert_eq!(r.on_text("v1", r#"{"type":"rec","action":"download","from":"2026-12-10T12:00","to":"2026-12-10T14:00"}"#), Some(None));
         // 作り終わるまで待つ (fetching の途中経過のあと sending に入る)
@@ -746,7 +747,7 @@ mod tests {
 
     #[test]
     fn cancel_and_leaving_remove_the_download() {
-        let mut r = Rec::new("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap();
+        let mut r = Rec::new("rtsp://admin:secret@127.0.0.1:554/trackID=1", "").unwrap();
         r.backend = Arc::new(Idis { config: Config { nvr: format!("127.0.0.1:{}", fake_nvr()), ..target("rtsp://admin:secret@127.0.0.1:554/trackID=1").unwrap().0 }, cam: 0 });
         r.on_text("v1", r#"{"type":"rec","action":"download","from":"2026-12-10T12:00","to":"2026-12-10T12:01"}"#);
         let tmp = r.downloads["v1"].tmp.clone();

@@ -1,4 +1,6 @@
 //! TS-NS320W 系のカメラの SD 録画を、見る側 (管理者の画面) から再生・取り出す (0.5.13〜。`rec::Backend`)。
+//! TS-NA230WP 系 (0.5.15〜) も同じ口で読む: 種類のフォルダが `Event` (`Schedule` でなく)、本体は `recdownload` でなく
+//! `GET /playmp4.cgi?storage=sd&file=/<SD のパス>` (cf-flickr-cam-worker と同じ)。どちらの並び・口かはカメラごとに確かめる。
 //!
 //! 手順は `cam_sd` (ingest の Worker と同じ): 一覧は管理画面の `sdcard.cgi` (XML)、本体は `recdownload` (POST)。
 //! どちらも HTTP Digest で、アカウントは RTSP と同じ (首振りの CGI と同じ)。宛先はこの PC の LAN の中のカメラ。
@@ -16,7 +18,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -33,8 +35,10 @@ use crate::rec::{Backend, DlInfo, Pacer};
 /// 管理画面の port の既定。テストと e2e の偽カメラだけ `ALC_CAM_HTTP_PORT` で変える (首振りと同じ)
 const HTTP_PORT: u16 = 80;
 const TIMEOUT: Duration = Duration::from_secs(15);
-/// スケジュール録画だけを見る (ingest と同じ)
-const KIND: &str = "Schedule";
+/// 見る種類のフォルダ (カメラ名の下)。TS-NS320W はスケジュール録画 `Schedule`、TS-NA230WP は `Event`
+const KINDS: [&str; 2] = ["Schedule", "Event"];
+/// TS-NA230WP 系の本体の口 (GET。後ろに SD のパス)
+const PLAYMP4_PATH: &str = "/playmp4.cgi?storage=sd&file=";
 /// 次のファイルが無いときの最後のファイルの長さの見込み (ingest と同じ)
 const LAST_LEN_SECS: i64 = 5 * 60;
 /// 再生で次のファイルを探しに先へ進む時間の上限
@@ -49,6 +53,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// SD の 1 本
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SdFile {
+    kind: String,
     date: String,
     hour: String,
     name: String,
@@ -290,15 +295,27 @@ fn read_moov(path: &Path) -> Result<Moov, String> {
     Err("録画ファイルに目次 (moov) がありません".into())
 }
 
+/// SD の並び: いちばん上のフォルダ (カメラ名) と、その下の種類のフォルダ (`Schedule` / `Event`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Layout {
+    root: String,
+    kinds: Vec<String>,
+}
+
 pub struct Sd {
     http: Arc<Http>,
-    /// SD のいちばん上のフォルダ (カメラ名)。最初に一覧が読めたら決まる (読めなければ SD の無いカメラとして何も出さない)
-    root: Arc<OnceLock<String>>,
+    /// SD の並び。最初に一覧が読めたら決まる (読めなければ SD の無いカメラとして何も出さない)
+    layout: Arc<OnceLock<Layout>>,
+    /// カメラは HTTP で答えたが SD が読めなかった理由 (見る側へ出す。答えないカメラは空のまま)
+    unavailable: Arc<OnceLock<String>>,
+    /// 本体の口: 0 = recdownload (POST) から、1 = playmp4.cgi (GET) から (うまくいった方を覚える)
+    mode: AtomicU8,
 }
 
 impl Sd {
-    /// RTSP の資格情報で管理画面 (port 80) に繋ぐ。SD の一覧が読めるかは裏で確かめる (読めたら caps が出る)
-    pub fn new(rtsp_url: &str) -> Option<Sd> {
+    /// RTSP の資格情報で管理画面 (port 80) に繋ぐ。SD の一覧が読めるかは裏で確かめる (読めたら caps が出る)。
+    /// `name` (録画の画面のカメラ名) は SD のいちばん上のフォルダを選ぶ手がかり
+    pub fn new(rtsp_url: &str, name: &str) -> Option<Sd> {
         let port = std::env::var("ALC_CAM_HTTP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(HTTP_PORT);
         let (host, _) = cam_rtsp::target(rtsp_url).ok()?;
         let u = cam_rtsp::parse_url(rtsp_url).ok()?;
@@ -307,45 +324,65 @@ impl Sd {
         }
         let cnonce = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
         let http = Arc::new(Http { host, port, user: u.user, pass: u.pass, challenge: Mutex::new(None), nc: AtomicU32::new(0), cnonce });
-        let sd = Sd { http, root: Arc::new(OnceLock::new()) };
-        let (http, root) = (sd.http.clone(), sd.root.clone());
+        let sd = Sd { http, layout: Arc::new(OnceLock::new()), unavailable: Arc::new(OnceLock::new()), mode: AtomicU8::new(0) };
+        let (http, layout, unavailable, name) = (sd.http.clone(), sd.layout.clone(), sd.unavailable.clone(), name.to_string());
         thread::spawn(move || {
             // カメラの起き上がりを待って何度か見る (SD の無いカメラ・別の機種なら諦める)
+            let mut last = None;
             for wait in [0, 10, 30, 60] {
                 thread::sleep(Duration::from_secs(wait));
-                if let Ok(r) = probe(&http) {
-                    let _ = root.set(r);
-                    return;
+                match probe(&http, &name) {
+                    Ok(l) => {
+                        let _ = layout.set(l);
+                        return;
+                    }
+                    Err(Probe::NoHttp) => last = None,
+                    Err(Probe::Bad(why)) => last = Some(why),
                 }
+            }
+            // HTTP では答えたのに SD が読めない: 理由を見る側へ (別の機種・資格情報・並び)
+            if let Some(why) = last {
+                let _ = unavailable.set(why);
             }
         });
         Some(sd)
     }
 
     #[cfg(test)]
-    fn with(http: Http, root: &str) -> Sd {
-        let r = OnceLock::new();
-        let _ = r.set(root.to_string());
-        Sd { http: Arc::new(http), root: Arc::new(r) }
+    fn with(http: Http, layout: Layout) -> Sd {
+        let l = OnceLock::new();
+        let _ = l.set(layout);
+        Sd { http: Arc::new(http), layout: Arc::new(l), unavailable: Arc::new(OnceLock::new()), mode: AtomicU8::new(0) }
+    }
+
+    fn layout(&self) -> Result<&Layout, String> {
+        self.layout.get().ok_or_else(|| "カメラの SD が読めません".into())
     }
 
     fn root(&self) -> Result<&str, String> {
-        self.root.get().map(String::as_str).ok_or_else(|| "カメラの SD が読めません".into())
+        self.layout().map(|l| l.root.as_str())
     }
 
     fn dirs(&self, dir: &str) -> Result<Vec<String>, String> {
         Ok(parse_listing(&self.http.get_text(&list_path(dir))?).dirs.into_iter().filter(|d| safe_segment(d)).collect())
     }
 
-    /// その時のフォルダの閉じたファイル (開始の順)
+    /// その時のフォルダ (種類ごと) の閉じた MP4 (開始の順)。時のフォルダが無ければ空
     fn files(&self, date: &str, hour: &str) -> Result<Vec<SdFile>, String> {
-        let dir = format!("{}/{KIND}/{date}/{hour}", self.root()?);
-        let mut out: Vec<SdFile> = parse_listing(&self.http.get_text(&list_path(&dir))?)
-            .files
-            .into_iter()
-            .filter(|f| wanted(&f.name) && f.name.ends_with(".mp4") && safe_segment(&f.name))
-            .filter_map(|f| Some(SdFile { start: file_start(&f.name)?, date: date.into(), hour: hour.into(), name: f.name, size: f.size }))
-            .collect();
+        let l = self.layout()?;
+        let mut out = Vec::new();
+        for kind in &l.kinds {
+            let dir = format!("{}/{kind}/{date}/{hour}", l.root);
+            out.extend(
+                parse_listing(&self.http.get_text(&list_path(&dir))?)
+                    .files
+                    .into_iter()
+                    .filter(|f| wanted(&f.name) && f.name.ends_with(".mp4") && safe_segment(&f.name))
+                    .filter_map(|f| {
+                        Some(SdFile { start: file_start(&f.name)?, kind: kind.clone(), date: date.into(), hour: hour.into(), name: f.name, size: f.size })
+                    }),
+            );
+        }
         out.sort_by_key(|f| f.start);
         Ok(out)
     }
@@ -375,38 +412,52 @@ impl Sd {
         Ok(None)
     }
 
-    /// 1 本を `path` に落とす。`progress(バイト)` が false なら止める。カメラが混んでいる (503。API は同時 3 本まで、
+    /// 1 本を `path` に落とす。`progress(バイト)` が false なら止める。口は `recdownload` (POST、TS-NS320W) と
+    /// `playmp4.cgi` (GET、TS-NA230WP) のうち前にうまくいった方から試す。カメラが混んでいる (503。API は同時 3 本まで、
     /// ingest の自動の切り出しと重なることがある) ときは少し待って取り直す
     fn fetch(&self, f: &SdFile, path: &Path, progress: &mut dyn FnMut(u64) -> bool) -> Result<(), String> {
-        let rec = Recording { camera: self.root()?, kind: KIND, date: &f.date, hour: &f.hour, name: &f.name };
-        let body = cam_sd::download_body(&rec.sd_path());
-        let mut status = 0;
+        let rec = Recording { camera: self.root()?, kind: &f.kind, date: &f.date, hour: &f.hour, name: &f.name };
+        let sd_path = rec.sd_path();
+        let post_body = cam_sd::download_body(&sd_path);
+        let get_path = format!("{PLAYMP4_PATH}{sd_path}");
+        let first = self.mode.load(Ordering::Relaxed);
+        let mut statuses = Vec::new();
         for wait in BUSY_RETRY_SECS {
             thread::sleep(Duration::from_secs(wait));
-            let mut w = BufWriter::new(File::create(path).map_err(|e| format!("一時ファイルを作れません: {e}"))?);
-            let mut got = 0u64;
-            status = self.http.call("POST", DOWNLOAD_PATH, body.as_bytes(), &mut |b| {
-                w.write_all(b).map_err(|e| format!("一時ファイルに書けません: {e}"))?;
-                got += b.len() as u64;
-                if progress(got) {
-                    Ok(())
-                } else {
-                    Err(cam_idis::fetch::CANCELLED.into())
+            statuses.clear();
+            for m in [first, 1 - first] {
+                let (method, p, body) = if m == 0 { ("POST", DOWNLOAD_PATH, post_body.as_bytes()) } else { ("GET", get_path.as_str(), &b""[..]) };
+                let mut w = BufWriter::new(File::create(path).map_err(|e| format!("一時ファイルを作れません: {e}"))?);
+                let mut got = 0u64;
+                let status = self.http.call(method, p, body, &mut |b| {
+                    w.write_all(b).map_err(|e| format!("一時ファイルに書けません: {e}"))?;
+                    got += b.len() as u64;
+                    if progress(got) {
+                        Ok(())
+                    } else {
+                        Err(cam_idis::fetch::CANCELLED.into())
+                    }
+                })?;
+                w.flush().map_err(|e| e.to_string())?;
+                if status == 200 {
+                    self.mode.store(m, Ordering::Relaxed);
+                    return Ok(());
                 }
-            })?;
-            w.flush().map_err(|e| e.to_string())?;
-            if status != 503 {
+                statuses.push(status);
+            }
+            // 混んでいる (503) 時だけ待って取り直す
+            if !statuses.contains(&503) {
                 break;
             }
             if !progress(0) {
                 return Err(cam_idis::fetch::CANCELLED.into());
             }
         }
-        match status {
-            200 => Ok(()),
-            503 => Err("カメラが混んでいて録画を落とせません (HTTP 503)。少し待ってからもう一度試してください".into()),
-            s => Err(format!("カメラから録画を落とせません (HTTP {s})")),
+        if statuses.contains(&503) {
+            return Err("カメラが混んでいて録画を落とせません (HTTP 503)。少し待ってからもう一度試してください".into());
         }
+        let s: Vec<String> = statuses.iter().map(u16::to_string).collect();
+        Err(format!("カメラから録画を落とせません (HTTP {})", s.join(" / ")))
     }
 
     /// 裏で 1 本落とす (再生で次のファイルを先に用意する)
@@ -420,13 +471,56 @@ impl Sd {
     }
 }
 
-/// SD の一覧が読めるか (いちばん上のフォルダが 1 つ)
-fn probe(http: &Http) -> Result<String, String> {
-    let dirs: Vec<String> = parse_listing(&http.get_text(&list_path(""))?).dirs.into_iter().filter(|d| safe_segment(d)).collect();
-    match dirs.as_slice() {
-        [one] => Ok(one.clone()),
-        _ => Err("SD のフォルダ (カメラ名) が特定できません".into()),
+/// SD の並びを確かめた結果の失敗
+#[derive(Debug, PartialEq)]
+enum Probe {
+    /// HTTP で答えない (管理画面の無いカメラ・電源が切れている)。見る側には何も出さない
+    NoHttp,
+    /// HTTP では答えたが SD が読めない (理由は見る側へ)
+    Bad(String),
+}
+
+/// SD の並び (いちばん上のフォルダと種類のフォルダ) を確かめる。いちばん上は `name` (カメラ名) と同じ名前を優先し、
+/// 種類のフォルダ (`Schedule` / `Event`) を持つものを選ぶ。一覧に出なくても `name` のフォルダは試す
+fn probe(http: &Http, name: &str) -> Result<Layout, Probe> {
+    let list = |dir: &str| -> Result<Vec<String>, Probe> {
+        let mut buf = Vec::new();
+        let status = http
+            .call("GET", &list_path(dir), b"", &mut |b| {
+                if buf.len() + b.len() > MAX_LIST {
+                    return Err("一覧が大きすぎます".into());
+                }
+                buf.extend_from_slice(b);
+                Ok(())
+            })
+            .map_err(|_| Probe::NoHttp)?;
+        match status {
+            200 => Ok(parse_listing(&String::from_utf8_lossy(&buf)).dirs.into_iter().filter(|d| safe_segment(d)).collect()),
+            401 => Err(Probe::Bad("カメラの管理画面にログインできません (RTSP と別のユーザー名・パスワードの可能性)".into())),
+            s => Err(Probe::Bad(format!("カメラの SD の一覧が読めません (HTTP {s})"))),
+        }
+    };
+    let top = list("")?;
+    let mut candidates: Vec<String> = Vec::new();
+    if safe_segment(name) {
+        candidates.push(name.to_string());
     }
+    candidates.extend(top.iter().filter(|d| d.as_str() != name).cloned());
+    let mut seen = Vec::new();
+    for root in &candidates {
+        let Ok(under) = list(root) else { continue };
+        let kinds: Vec<String> = KINDS.iter().filter(|k| under.iter().any(|d| d == *k)).map(|k| k.to_string()).collect();
+        if !kinds.is_empty() {
+            return Ok(Layout { root: root.clone(), kinds });
+        }
+        seen.push(format!("{root}/[{}]", under.join(", ")));
+    }
+    Err(Probe::Bad(format!(
+        "カメラの SD に録画のフォルダ (Schedule / Event) が見つかりません (いちばん上: [{}]{}{})",
+        top.join(", "),
+        if seen.is_empty() { "" } else { "、その下: " },
+        seen.join(" ")
+    )))
 }
 
 /// `Arc<Sd>` を `Backend` として使う (再生の先読みで自分を別スレッドへ渡すため)
@@ -440,19 +534,31 @@ impl Sd {
 
 impl Backend for SdBackend {
     fn caps(&self) -> Option<Value> {
-        self.0.root.get().map(|_| json!({ "source": "sd" }))
+        if self.0.layout.get().is_some() {
+            return Some(json!({ "source": "sd" }));
+        }
+        // HTTP では答えたが SD が読めなかった: 理由を出す (見る側は「録画: 使えません」とその理由)
+        self.0.unavailable.get().map(|why| json!({ "source": "sd", "unavailable": why }))
     }
 
     fn days(&self) -> Result<Vec<String>, String> {
-        let root = self.0.root()?.to_string();
-        let mut days: Vec<String> = self.0.dirs(&format!("{root}/{KIND}"))?.into_iter().filter(|d| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit())).collect();
+        let l = self.0.layout()?.clone();
+        let mut days: Vec<String> = Vec::new();
+        for kind in &l.kinds {
+            days.extend(self.0.dirs(&format!("{}/{kind}", l.root))?.into_iter().filter(|d| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit())));
+        }
         days.sort_unstable_by(|a, b| b.cmp(a));
+        days.dedup();
         Ok(days.iter().map(|d| format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..])).collect())
     }
 
     fn hours(&self, day: u32) -> Result<Vec<bool>, String> {
-        let root = self.0.root()?.to_string();
-        let hours: Vec<usize> = self.0.dirs(&format!("{root}/{KIND}/{}", ymd(day)))?.iter().filter_map(|h| h.parse().ok()).collect();
+        let l = self.0.layout()?.clone();
+        let mut hours: Vec<usize> = Vec::new();
+        for kind in &l.kinds {
+            // その日のフォルダが無い種類は空 (一覧は 200 で空を返す)
+            hours.extend(self.0.dirs(&format!("{}/{kind}/{}", l.root, ymd(day)))?.iter().filter_map(|h| h.parse::<usize>().ok()));
+        }
         Ok((0..24).map(|h| hours.contains(&h)).collect())
     }
 
@@ -575,7 +681,7 @@ pub(crate) mod tests {
         assert_eq!(proto::fmt_time(file_start("Schedule20261023_125448.mp4").unwrap()), "2026-10-23 12:54:48");
         assert_eq!(file_start("Schedule20261023_1254.mp4"), None);
         assert_eq!(file_start("x.jpg"), None);
-        let f = |s: &str| SdFile { date: String::new(), hour: String::new(), name: String::new(), size: 0, start: proto::parse_time(s).unwrap() };
+        let f = |s: &str| SdFile { kind: String::new(), date: String::new(), hour: String::new(), name: String::new(), size: 0, start: proto::parse_time(s).unwrap() };
         let e = ends(&[f("2026-10-23 12:00:00"), f("2026-10-23 12:04:00")]);
         assert_eq!(e.iter().map(|v| proto::fmt_time(*v)).collect::<Vec<_>>(), ["2026-10-23 12:04:00", "2026-10-23 12:09:00"]);
     }
@@ -632,12 +738,19 @@ pub(crate) mod tests {
 
     /// 偽の TS-NS320W (認証なし)。2026-12-11 の 08:00:00 と 08:00:02 に 2 秒ずつ、10:00:00 に 2 秒 (9 時は無い)
     pub(crate) fn fake_sd_camera() -> u16 {
+        fake_camera(false)
+    }
+
+    /// `na230`: TS-NA230WP 風 (カメラ名 TS-NA230WP-48・種類 Event・本体は playmp4.cgi の GET、recdownload は 404・
+    /// いちばん上に関係ないフォルダもある)
+    pub(crate) fn fake_camera(na230: bool) -> u16 {
+        let (root, kind) = if na230 { ("TS-NA230WP-48", "Event") } else { ("TS-NS320W-55", "Schedule") };
         use std::net::TcpListener;
-        let files: Vec<(&str, &str, Vec<u8>)> = vec![
-            ("08", "Schedule20261211_080000.mp4", mp4(2)),
-            ("08", "Schedule20261211_080002.mp4", mp4(2)),
-            ("08", "Schedule20261211_080004_!.mp4", Vec::new()), // 書き込み途中は見ない
-            ("10", "Schedule20261211_100000.mp4", mp4(2)),
+        let files: Vec<(&str, String, Vec<u8>)> = vec![
+            ("08", format!("{kind}20261211_080000.mp4"), mp4(2)),
+            ("08", format!("{kind}20261211_080002.mp4"), mp4(2)),
+            ("08", format!("{kind}20261211_080004_!.mp4"), Vec::new()), // 書き込み途中は見ない
+            ("10", format!("{kind}20261211_100000.mp4"), mp4(2)),
         ];
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -659,28 +772,49 @@ pub(crate) mod tests {
                     let _ = s.write_all(body);
                 };
                 if let Some(dir) = line.split("dir=").nth(1).map(|d| d.split('&').next().unwrap_or("").to_string()) {
-                    let xml = match dir.as_str() {
-                        "" => r#"<SDCard><Dir name="TS-NS320W-55" path="/TS-NS320W-55/"></Dir></SDCard>"#.to_string(),
-                        "TS-NS320W-55/Schedule" => r#"<SDCard><Dir name="20261211" path="x"></Dir></SDCard>"#.to_string(),
-                        "TS-NS320W-55/Schedule/20261211" => r#"<SDCard><Dir name="08" path="x"></Dir><Dir name="10" path="x"></Dir></SDCard>"#.to_string(),
-                        d => {
-                            let hour = d.rsplit('/').next().unwrap_or("");
-                            let items: String = files
-                                .iter()
-                                .filter(|(h, _, _)| d.starts_with("TS-NS320W-55/Schedule/20261211/") && *h == hour)
-                                .map(|(_, n, b)| format!("<File><Name>{n}</Name><Size>{}</Size></File>", b.len()))
-                                .collect();
-                            format!("<SDCard>{items}</SDCard>")
+                    let d = dir.as_str();
+                    let xml = if d.is_empty() {
+                        if na230 {
+                            format!(r#"<SDCard><Dir name="LOST.DIR" path="/"></Dir><Dir name="{root}" path="/"></Dir></SDCard>"#)
+                        } else {
+                            format!(r#"<SDCard><Dir name="{root}" path="/"></Dir></SDCard>"#)
                         }
+                    } else if d == root {
+                        format!(r#"<SDCard><Dir name="{kind}" path="x"></Dir><Dir name="Snapshot" path="x"></Dir></SDCard>"#)
+                    } else if d == format!("{root}/{kind}") {
+                        r#"<SDCard><Dir name="20261211" path="x"></Dir></SDCard>"#.to_string()
+                    } else if d == format!("{root}/{kind}/20261211") {
+                        r#"<SDCard><Dir name="08" path="x"></Dir><Dir name="10" path="x"></Dir></SDCard>"#.to_string()
+                    } else {
+                        let hour = d.rsplit('/').next().unwrap_or("");
+                        let items: String = files
+                            .iter()
+                            .filter(|(h, _, _)| d.starts_with(&format!("{root}/{kind}/20261211/")) && *h == hour)
+                            .map(|(_, n, b)| format!("<File><Name>{n}</Name><Size>{}</Size></File>", b.len()))
+                            .collect();
+                        format!("<SDCard>{items}</SDCard>")
                     };
                     reply(&mut s, xml.as_bytes());
+                } else if na230 && line.starts_with("GET /playmp4.cgi") {
+                    let found = files.iter().find(|(_, n, _)| line.contains(&format!("/{root}/{kind}/20261211/")) && line.contains(&format!("/{n} ")));
+                    match found {
+                        Some((_, _, b)) => {
+                            let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n");
+                            let _ = s.write_all(b);
+                        }
+                        None => {
+                            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                        }
+                    }
+                } else if na230 && line.starts_with("POST") {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                 } else if line.starts_with("POST") && !req.contains("Content-Type: application/x-www-form-urlencoded") {
                     // 本物は管理画面と違う Content-Type の recdownload に 503 を返す
                     let _ = s.write_all(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
                 } else if line.starts_with("POST") {
                     // 本文 (XML) の中のファイル名を探す
                     let mut body = buf.clone();
-                    while !files.iter().any(|(_, n, _)| String::from_utf8_lossy(&body).contains(n)) {
+                    while !files.iter().any(|(_, n, _)| String::from_utf8_lossy(&body).contains(n.as_str())) {
                         let n = s.read(&mut chunk).unwrap_or(0);
                         if n == 0 {
                             break;
@@ -704,9 +838,56 @@ pub(crate) mod tests {
         port
     }
 
+    fn http(port: u16) -> Http {
+        Http { host: "127.0.0.1".into(), port, user: "admin".into(), pass: "pw".into(), challenge: Mutex::new(None), nc: AtomicU32::new(0), cnonce: "c".into() }
+    }
+
+    #[test]
+    fn na230_layout_event_folder_and_playmp4() {
+        let port = fake_camera(true);
+        // いちばん上に関係ないフォルダがあっても、種類のフォルダを持つ方を選ぶ (名前の手がかりが無くても)
+        assert_eq!(probe(&http(port), "").unwrap(), Layout { root: "TS-NA230WP-48".into(), kinds: vec!["Event".into()] });
+        assert_eq!(probe(&http(port), "TS-NA230WP-48").unwrap().root, "TS-NA230WP-48");
+        let sd = Sd::with(http(port), probe(&http(port), "TS-NA230WP-48").unwrap());
+        let b = sd.into_backend();
+        assert_eq!(b.days().unwrap(), ["2026-12-11"]);
+        let out = Tmp(tmp_path());
+        let info = b
+            .download(proto::parse_time("2026-12-11 08:00:01").unwrap(), proto::parse_time("2026-12-11 08:00:03").unwrap(), &out.0, &mut |_| true)
+            .unwrap();
+        assert!(info.name.starts_with("TS-NA230WP-48_20261211-08000"), "{}", info.name);
+        // recdownload は 404 → playmp4.cgi で取れ、以後はそちらから
+        assert_eq!(b.0.mode.load(Ordering::Relaxed), 1);
+        assert!(read_moov(&out.0).unwrap().track(Kind::Video).unwrap().samples.len() >= 10);
+    }
+
+    #[test]
+    fn probe_reports_why_when_the_camera_answers() {
+        // HTTP で答えない (Tapo など): 何も出さない
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert_eq!(probe(&http(closed), ""), Err(Probe::NoHttp));
+        // 答えるが 401 / 並びが違う: 理由を出す
+        use std::net::TcpListener;
+        let serve = |reply: &'static [u8]| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            thread::spawn(move || {
+                for mut s in l.incoming().flatten() {
+                    let mut b = [0u8; 4096];
+                    let _ = s.read(&mut b);
+                    let _ = s.write_all(reply);
+                }
+            });
+            port
+        };
+        let p401 = serve(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        assert!(matches!(probe(&http(p401), ""), Err(Probe::Bad(w)) if w.contains("ログインできません")));
+        let other = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 47\r\n\r\n<SDCard><Dir name=\"DCIM\" path=\"/\"></Dir></SDCard>");
+        assert!(matches!(probe(&http(other), ""), Err(Probe::Bad(w)) if w.contains("Schedule / Event") && w.contains("DCIM")));
+    }
+
     pub(crate) fn sd_for(port: u16) -> Sd {
-        let http = Http { host: "127.0.0.1".into(), port, user: "admin".into(), pass: "pw".into(), challenge: Mutex::new(None), nc: AtomicU32::new(0), cnonce: "c".into() };
-        Sd::with(http, "TS-NS320W-55")
+        Sd::with(http(port), Layout { root: "TS-NS320W-55".into(), kinds: vec!["Schedule".into()] })
     }
 
     #[test]
