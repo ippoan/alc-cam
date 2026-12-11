@@ -225,7 +225,8 @@ class Relay {
     this.hostReady = false;
     this.set({ host: ['起動中…', ''] });
     this.host = new Host({
-      config: { rtsp_url: this.settings.rtspUrl, stun: this.settings.stun },
+      // name: 録画の画面のカメラ名 (SD のいちばん上のフォルダを選ぶ手がかり。0.5.15〜。古い host は読まない)
+      config: { rtsp_url: this.settings.rtspUrl, stun: this.settings.stun, name: this.settings.name ?? '' },
       onMessage: (msg) => this.onHost(msg),
       onDown: (reason, expected) => {
         this.hostReady = false;

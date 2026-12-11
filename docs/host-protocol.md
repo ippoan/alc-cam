@@ -20,7 +20,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 
 | type | 中身 | いつ |
 |---|---|---|
-| `config` | `rtsp_url`, `stun` (`host:port`) | 起動直後に 1 回。host はこれを受けたら見る人を待たずに RTSP を張る |
+| `config` | `rtsp_url`, `stun` (`host:port`), `name` (録画の画面のカメラ名、0.5.15〜。SD の並びの手がかり) | 起動直後に 1 回。host はこれを受けたら見る人を待たずに RTSP を張る |
 | `start` | `viewer_id` | cam-room で `peer_joined {role: admin, viewer_id}` を受けた時 (見る人が来た)。同じ id なら作り直し |
 | `stop` | `viewer_id` | `peer_left {role: admin, viewer_id}` の時。cam-room の WebSocket が切れた時は居た全員ぶん。その人の PeerConnection だけ畳む (最後の 1 人でも RTSP は張ったまま) |
 | `sdp_answer` | `viewer_id`, `sdp` | cam-room から answer が来た時 |
@@ -358,6 +358,11 @@ host は 1 本ずつ一時フォルダに丸ごと落としてから読む (最�
   次のファイルは流している間に裏で落とす。ファイルの間の空きと録画の無い時間は飛ばす。音は流さない
 - 取り出し: 重なるファイルを落とし、`cam_mp4::plan_clip` で切ってつなぐ (再エンコードなし、音も入る)。名前は `<SD のカメラ名>_<開始>_<終了>.mp4`
 - 書き込み途中 (`_!`) のファイルは使わない (今録っている 4 分は見られない)
+- TS-NA230WP 系 (0.5.15〜): 種類のフォルダが `Event`、本体は `GET /playmp4.cgi?storage=sd&file=/<SD のパス>` (cf-flickr-cam-worker と同じ)。
+  host は SD のいちばん上のフォルダのうち `Schedule` か `Event` を持つものを選び (拡張が `config` の `name` で渡すカメラ名を優先)、
+  本体は `recdownload` (POST) と `playmp4.cgi` (GET) のうちうまくいった方を覚える
+- カメラが HTTP で答えたのに SD が読めない (ログインできない・並びが違う) ときは、caps に `unavailable` (理由) を入れて出す
+  (`{"type":"rec","event":"caps","source":"sd","unavailable":"…"}`。見る側は「録画: 使えません」と理由を出す)。HTTP で答えないカメラ (Tapo など) は何も出さない
 
 時刻は録画機の時計 (`YYYY-MM-DD HH:MM:SS`)。0.5.10 までの host は `rec` を知らず黙って捨てる (`caps` も出さないので見る側はボタンを出さない)。
 
