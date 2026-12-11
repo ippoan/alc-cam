@@ -10,6 +10,7 @@
 #   pwsh scripts/pack-release.ps1 -Version 0.3.1
 # extension/manifest.json と host/Cargo.toml の版が -Version と揃っていなければ止まる。
 param([Parameter(Mandatory)][string]$Version, [string]$Out = 'dist',
+    [string]$Exe64 = 'target/release/alc-cam-host.exe',
     [string]$Exe86 = 'target/i686-win7-windows-msvc/release/alc-cam-host.exe')
 
 $ErrorActionPreference = 'Stop'
@@ -22,7 +23,7 @@ if ($h -ne $Version) { throw "host/Cargo.toml の版 ($h) が $Version と違い
 
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $exe = Join-Path $Out 'alc-cam-host.exe'
-Copy-Item -Force -Path target/release/alc-cam-host.exe -Destination $exe
+Copy-Item -Force -Path $Exe64 -Destination $exe
 # PowerShell の変数名は大文字・小文字を区別しない (引数の $Exe86 と同じ名前にすると上書きされる)
 $hostX86 = Join-Path $Out 'alc-cam-host-x86.exe'
 Copy-Item -Force -Path $Exe86 -Destination $hostX86
