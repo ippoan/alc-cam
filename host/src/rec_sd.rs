@@ -39,6 +39,8 @@ const KIND: &str = "Schedule";
 const LAST_LEN_SECS: i64 = 5 * 60;
 /// 再生で次のファイルを探しに先へ進む時間の上限
 const SCAN_HOURS: i64 = 24;
+/// カメラが混んでいる (503) ときに取り直すまでの待ち (秒)。最初は待たない
+const BUSY_RETRY_SECS: [u64; 4] = [0, 2, 5, 10];
 /// 一覧の応答の上限
 const MAX_LIST: usize = 4 * 1024 * 1024;
 
@@ -115,7 +117,8 @@ impl Http {
         let host = if self.port == 80 { self.host.clone() } else { format!("{}:{}", self.host, self.port) };
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
         if !body.is_empty() {
-            req += "Content-Type: application/xml\r\n";
+            // 管理画面 (axios) と同じ。ingest の Worker もこれで送っている (XML の Content-Type だと 503、JSON だと 400)
+            req += "Content-Type: application/x-www-form-urlencoded\r\n";
         }
         if let Some(ch) = self.challenge.lock().ok().and_then(|c| c.clone()) {
             let nc = self.nc.fetch_add(1, Ordering::Relaxed) + 1;
@@ -372,25 +375,38 @@ impl Sd {
         Ok(None)
     }
 
-    /// 1 本を `path` に落とす。`progress(バイト)` が false なら止める
+    /// 1 本を `path` に落とす。`progress(バイト)` が false なら止める。カメラが混んでいる (503。API は同時 3 本まで、
+    /// ingest の自動の切り出しと重なることがある) ときは少し待って取り直す
     fn fetch(&self, f: &SdFile, path: &Path, progress: &mut dyn FnMut(u64) -> bool) -> Result<(), String> {
         let rec = Recording { camera: self.root()?, kind: KIND, date: &f.date, hour: &f.hour, name: &f.name };
-        let mut w = BufWriter::new(File::create(path).map_err(|e| format!("一時ファイルを作れません: {e}"))?);
-        let mut got = 0u64;
-        let status = self.http.call("POST", DOWNLOAD_PATH, cam_sd::download_body(&rec.sd_path()).as_bytes(), &mut |b| {
-            w.write_all(b).map_err(|e| format!("一時ファイルに書けません: {e}"))?;
-            got += b.len() as u64;
-            if progress(got) {
-                Ok(())
-            } else {
-                Err(cam_idis::fetch::CANCELLED.into())
+        let body = cam_sd::download_body(&rec.sd_path());
+        let mut status = 0;
+        for wait in BUSY_RETRY_SECS {
+            thread::sleep(Duration::from_secs(wait));
+            let mut w = BufWriter::new(File::create(path).map_err(|e| format!("一時ファイルを作れません: {e}"))?);
+            let mut got = 0u64;
+            status = self.http.call("POST", DOWNLOAD_PATH, body.as_bytes(), &mut |b| {
+                w.write_all(b).map_err(|e| format!("一時ファイルに書けません: {e}"))?;
+                got += b.len() as u64;
+                if progress(got) {
+                    Ok(())
+                } else {
+                    Err(cam_idis::fetch::CANCELLED.into())
+                }
+            })?;
+            w.flush().map_err(|e| e.to_string())?;
+            if status != 503 {
+                break;
             }
-        })?;
-        w.flush().map_err(|e| e.to_string())?;
-        if status != 200 {
-            return Err(format!("カメラから録画を落とせません (HTTP {status})"));
+            if !progress(0) {
+                return Err(cam_idis::fetch::CANCELLED.into());
+            }
         }
-        Ok(())
+        match status {
+            200 => Ok(()),
+            503 => Err("カメラが混んでいて録画を落とせません (HTTP 503)。少し待ってからもう一度試してください".into()),
+            s => Err(format!("カメラから録画を落とせません (HTTP {s})")),
+        }
     }
 
     /// 裏で 1 本落とす (再生で次のファイルを先に用意する)
@@ -658,6 +674,9 @@ pub(crate) mod tests {
                         }
                     };
                     reply(&mut s, xml.as_bytes());
+                } else if line.starts_with("POST") && !req.contains("Content-Type: application/x-www-form-urlencoded") {
+                    // 本物は管理画面と違う Content-Type の recdownload に 503 を返す
+                    let _ = s.write_all(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
                 } else if line.starts_with("POST") {
                     // 本文 (XML) の中のファイル名を探す
                     let mut body = buf.clone();
@@ -670,7 +689,11 @@ pub(crate) mod tests {
                     }
                     let text = String::from_utf8_lossy(&body);
                     match files.iter().find(|(_, n, _)| text.contains(&format!("/{n}<"))) {
-                        Some((_, _, b)) => reply(&mut s, b),
+                        // 本物は Content-Length の無い HTTP/1.0 で返して切る
+                        Some((_, _, b)) => {
+                            let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n");
+                            let _ = s.write_all(b);
+                        }
                         None => {
                             let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                         }
