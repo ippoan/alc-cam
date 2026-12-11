@@ -99,6 +99,17 @@ pub fn to_screen(pos: Pos, r: Rect) -> (i32, i32) {
     (axis(r.left, r.right, pos.x), axis(r.top, r.bottom, pos.y))
 }
 
+/// 画面座標 → `SendInput` の絶対座標 (`MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`)。仮想画面 (全モニターを囲む矩形) の
+/// 左上が 0、右下の画素が 65535 になる。仮想画面の外は端に寄せる
+pub fn to_absolute((x, y): (i32, i32), virt: Rect) -> (i32, i32) {
+    let axis = |v: i32, lo: i32, hi: i32| {
+        let n = i64::from((hi - lo - 1).max(1));
+        let d = i64::from(v.clamp(lo, hi - 1) - lo);
+        ((d * 65535 + n / 2) / n) as i32
+    };
+    (axis(x, virt.left, virt.right), axis(y, virt.top, virt.bottom))
+}
+
 /// 最短の間 (`gap`) より詰めて来たものは最後の 1 つだけ溜め、間が空いたら [`Throttle::poll`] で出す (最後の値優先)
 #[derive(Debug, Clone)]
 pub struct Throttle<T> {
@@ -506,5 +517,19 @@ mod tests {
         assert_eq!(b.forget("a"), [Change::Hide { viewer: "a".into(), slot: 0, why: Hidden::Left }]);
         assert!(!b.any_visible());
         assert_eq!(b.slot_of("a"), None);
+    }
+
+    #[test]
+    fn absolute_spans_the_virtual_desktop() {
+        // 1920x1080 が 1 枚: 左上 0・右下の画素 65535・中央はおよそ半分
+        let one = Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(to_absolute((0, 0), one), (0, 0));
+        assert_eq!(to_absolute((1919, 1079), one), (65535, 65535));
+        assert_eq!(to_absolute((960, 540), one), (32785, 32798));
+        // 左にもう 1 枚 (仮想画面の左端が負): プライマリの左上は 0 ではない
+        let two = Rect { left: -1920, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(to_absolute((0, 0), two), (32776, 0));
+        // 外は端に寄せる
+        assert_eq!(to_absolute((5000, -10), one), (65535, 0));
     }
 }
