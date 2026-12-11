@@ -19,3 +19,10 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+# PR / main の CI の windows job が使う (タグの Release は release)。LTO と 1 本の codegen をやめて速く作る
+# (release では依存ごと毎回 LTO し直すので、キャッシュが当たっても 64 ビットだけで 100 秒かかっていた)
+[profile.ci]
+inherits = "release"
+lto = false
+codegen-units = 16
