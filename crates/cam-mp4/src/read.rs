@@ -101,12 +101,19 @@ pub fn parse_moov(moov: &[u8]) -> Result<Moov, Error> {
     if child(body, b"mvex")?.is_some() {
         return err("断片化 MP4 には対応していません");
     }
+    // mvhd の timescale (編集リストの区間の長さの単位)
+    let movie_timescale = child(body, b"mvhd")?.and_then(|(_, b)| {
+        let mut r = Rd::new(b);
+        let v = r.version().ok()?;
+        r.take(if v == 1 { 16 } else { 8 }).ok()?;
+        r.u32().ok()
+    });
     let mut tracks = Vec::new();
     for (kind, _, trak) in children(body)? {
         if &kind != b"trak" {
             continue;
         }
-        if let Some(t) = parse_trak(trak)? {
+        if let Some(t) = parse_trak(trak, movie_timescale)? {
             tracks.push(t);
         }
     }
@@ -116,10 +123,42 @@ pub fn parse_moov(moov: &[u8]) -> Result<Moov, Error> {
     Ok(Moov { tracks })
 }
 
-fn parse_trak(trak: &[u8]) -> Result<Option<Track>, Error> {
-    if child(trak, b"edts")?.is_some() {
-        return err("編集リスト (edts) 付きのトラックには対応していません");
+/// 無視してよい編集リストの、ずれの上限 (秒)。カメラが付けるのは頭の空き (empty edit) か、メディアの頭を少し後ろから
+/// 始める 1 区間だけで、ずれは 1 秒に満たない
+const EDIT_IGNORE_SECS: f64 = 2.0;
+
+/// 編集リスト (`edts`/`elst`) が「頭の空き + 等倍の 1 区間」で、ずれが小さければ無視してよい (Ok)。
+/// 出力 (`plan_clip`) は編集リストを写さないので、ずれの分だけ時刻が前後する (1 秒未満)。それ以外は Err
+fn check_edits(edts: &[u8], movie_timescale: Option<u32>, media_timescale: u32) -> Result<(), Error> {
+    let unsupported = |why: &str| err(format!("編集リスト (edts) 付きのトラックには対応していません ({why})"));
+    let Some((_, elst)) = child(edts, b"elst")? else { return Ok(()) };
+    let mut r = Rd::new(elst);
+    let v = r.version()?;
+    let n = r.u32()?;
+    let (mut normal, mut empty_secs, mut shift_secs) = (0, 0.0, 0.0);
+    for _ in 0..n {
+        let (dur, media_time) = if v == 1 { (r.u64()?, r.u64()? as i64) } else { (u64::from(r.u32()?), i64::from(r.u32()? as i32)) };
+        let rate = r.u32()?;
+        if media_time == -1 {
+            empty_secs += dur as f64 / f64::from(movie_timescale.unwrap_or(media_timescale).max(1));
+            continue;
+        }
+        if rate != 0x0001_0000 {
+            return unsupported("等倍でない区間");
+        }
+        normal += 1;
+        shift_secs += media_time as f64 / f64::from(media_timescale);
     }
+    if normal > 1 {
+        return unsupported("区間が複数");
+    }
+    if empty_secs + shift_secs >= EDIT_IGNORE_SECS {
+        return unsupported("ずれが大きい");
+    }
+    Ok(())
+}
+
+fn parse_trak(trak: &[u8], movie_timescale: Option<u32>) -> Result<Option<Track>, Error> {
     let (tkhd, _) = need(trak, b"tkhd")?;
     let (_, mdia) = need(trak, b"mdia")?;
     let (mdhd, mdhd_body) = need(mdia, b"mdhd")?;
@@ -139,6 +178,9 @@ fn parse_trak(trak: &[u8]) -> Result<Option<Track>, Error> {
     };
     if timescale == 0 {
         return err("timescale が 0 です");
+    }
+    if let Some((_, edts)) = child(trak, b"edts")? {
+        check_edits(edts, movie_timescale, timescale)?;
     }
     let (_, minf) = need(mdia, b"minf")?;
     let media_header = match kind {
@@ -272,4 +314,37 @@ fn build_samples(stbl: &[u8]) -> Result<Vec<Sample>, Error> {
         return err("チャンクに入っているサンプル数が stsz と合いません");
     }
     Ok(samples)
+}
+
+#[cfg(test)]
+mod edts_tests {
+    use super::*;
+
+    /// elst (version 0) を持つ edts の中身
+    fn edts(entries: &[(u32, i32, u32)]) -> Vec<u8> {
+        let mut elst = vec![0, 0, 0, 0];
+        elst.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for (dur, t, rate) in entries {
+            elst.extend_from_slice(&dur.to_be_bytes());
+            elst.extend_from_slice(&t.to_be_bytes());
+            elst.extend_from_slice(&rate.to_be_bytes());
+        }
+        let mut b = ((elst.len() + 8) as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(b"elst");
+        b.extend_from_slice(&elst);
+        b
+    }
+
+    #[test]
+    fn small_simple_edits_are_ignored() {
+        const ONE: u32 = 0x0001_0000;
+        // 頭の空き 0.1 秒 + メディアの頭 0.2 秒後から (movie 1000/s、media 90000/s)
+        assert!(check_edits(&edts(&[(100, -1, ONE), (60_000, 18_000, ONE)]), Some(1000), 90_000).is_ok());
+        assert!(check_edits(&edts(&[(60_000, 0, ONE)]), Some(1000), 90_000).is_ok());
+        assert!(check_edits(&[], Some(1000), 90_000).is_ok(), "elst が無い");
+        let e = |r: Result<(), Error>| r.unwrap_err().0;
+        assert!(e(check_edits(&edts(&[(1, 0, ONE), (1, 9000, ONE)]), Some(1000), 90_000)).contains("区間が複数"));
+        assert!(e(check_edits(&edts(&[(1, 0, ONE / 2)]), Some(1000), 90_000)).contains("等倍でない"));
+        assert!(e(check_edits(&edts(&[(5000, -1, ONE), (1, 0, ONE)]), Some(1000), 90_000)).contains("ずれが大きい"));
+    }
 }
