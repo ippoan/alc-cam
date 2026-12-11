@@ -13,6 +13,7 @@
 | `{ type: 'cam_status' }` | `{ ok: true, status }` | 0.4.2〜 |
 | `{ type: 'cam_control', action }` | `{ ok, message, status }` | 0.4.2〜 |
 | `{ type: 'cam_pointer', viewer_id, pointer }` | `{ ok, via }` | 0.5.2〜 |
+| `{ type: 'cam_idis', action, ... }` | `{ ok, ... }` / `{ ok: false, error }` | 0.5.9〜 |
 
 0.4.1 までの拡張は `cam_status` / `cam_control` に `{ ok: false }` を返す。拡張が無い・止まっているときは
 callback で `chrome.runtime.lastError` が立つ (呼び手は「拡張が見つかりません」として扱う)。
@@ -77,3 +78,21 @@ callback で `chrome.runtime.lastError` が立つ (呼び手は「拡張が見�
   ポインタのためだけに host を起動して渡した。その host は RTSP を張らず、最後の 1 通から 10 秒で切る
 - 呼び手は返事を待たずに送ってよい (move は最大 30Hz)
 - 0.5.1 までの拡張は `{ ok: false, error: 'unknown' }` を返す (何も描かない)
+
+## `cam_idis` (0.5.9〜)
+
+この PC の host の設定 (`idis.json`) の IDIS の NVR から、録画の一覧を読み、指定したカメラと時間帯を MP4 にして**この PC に保存する**
+(alc の画面の「録画データの取り出し」)。中身はパネルの「IDIS 録画の取り出し」と同じ (`extension/lib/idis.js` の `idisRequest`)。
+NVR の接続先とパスワードは host の設定にだけあり、ここでは受け渡ししない。形は `docs/host-protocol.md` の「IDIS の NVR の録画」。
+
+| `action` | ほかの欄 | 返事 |
+|---|---|---|
+| `list` | — | `{ ok, cameras, days: [{ date, cams }] }` (NVR に繋いで読むので数秒〜十数秒かかる) |
+| `list_day` | `date` (`YYYY-MM-DD`) | `{ ok, date, cameras, hours }` (`hours[h]` は h 時に録画のあるカメラ。0 始まり = CH1) |
+| `fetch` | `cam`, `from`, `to` (`YYYY-MM-DDTHH:MM[:SS]`、NVR の時計) | `{ ok, id }` (始めただけ。取り出し中なら `{ ok: false }`) |
+| `status` | — | `{ ok, job }`。`job` は `{ id, cam, from, to, state: running / done / error, time, frames, bytes, path, first, last, gaps, message }` か `null` |
+| `cancel` | — | `{ ok }` |
+
+- 呼び手は `fetch` のあと `status` を 1 秒ごとに聞いて途中経過を出す (取り出しは拡張の service worker と host が続け、画面を閉じても止まらない)
+- 失敗は `{ ok: false, error }` (設定が無い・NVR に繋がらない・ログインできない・録画が無い 等の文言)
+- Windows 7 (サイドパネルの無い Chrome) では `{ ok: false, error: 'この PC (Windows 7) では…' }`。0.5.8 までの拡張は `{ ok: false, error: 'unknown' }`

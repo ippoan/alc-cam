@@ -39,7 +39,8 @@
 // 渡してくる。配信中の host があればそこへ stdin の pointer で、無ければ (カメラの無い PC・停止中) ポインタのためだけに host を
 // 起動して渡し、最後の 1 通から POINTER_IDLE_MS で切る。カーソルを動かし押すのは host (Windows)。docs/extension-messages.md
 //
-// IDIS の NVR の録画 (0.5.8〜): パネルの「IDIS 録画の取り出し」から {type:'idis', action} が来る。このためだけに host を起動し
+// IDIS の NVR の録画 (0.5.8〜): パネルの「IDIS 録画の取り出し」から {type:'idis', action} が、
+// 点呼の PWA の「録画データの取り出し」から {type:'cam_idis', action} (0.5.9〜) が来る。このためだけに host を起動し
 // (カメラの host とは別)、一覧と取り出しを頼む。接続先と資格情報は host の idis.json にだけある。lib/idis.js
 //
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
@@ -657,6 +658,11 @@ async function onExternal(msg, sender) {
     return p ? { ok: true, via: sendPointer(p.viewerId, p.pointer) } : { ok: false, error: 'pointer' };
   }
   if (msg?.type === 'cam_status') return { ok: true, status: await snapshot() };
+  // IDIS の NVR の録画 (0.5.9〜。パネルの欄と同じ idisRequest)。Windows 7 (サイドパネルの無い Chrome) では使わない
+  if (msg?.type === 'cam_idis') {
+    if (!chrome.sidePanel) return { ok: false, error: 'この PC (Windows 7) では IDIS の録画の取り出しは使えません' };
+    return idisRequest(msg);
+  }
   if (msg?.type === 'cam_control' && CONTROL_ACTIONS.includes(msg.action)) {
     const r = await control(msg.action);
     return { ...r, status: await snapshot() };
