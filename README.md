@@ -131,7 +131,8 @@ runner のユーザーに入れ、自己更新の書き換えを真似て `msiex
 
 CI の `windows` job は、PR と main では `ci` プロファイル (LTO なし・`codegen-units = 16`) で作り、タグ (Release) だけ `release`
 (LTO・`codegen-units = 1` で小さく) で作る。キャッシュは rust-cache (キーに profile) と、32 ビット・Windows 7 向けの
-`target/i686-win7-windows-msvc` (nightly の build-std の出力。rust-cache は持たない) の 2 つ。PR で保存したキャッシュは
+`target/i686-win7-windows-msvc` (nightly の build-std の出力。rust-cache は持たない)、それに nightly そのもの。nightly は
+`ci.yml` の `NIGHTLY` で日付に固定している (入れ直すと std の元のファイルの時刻が変わり、全部作り直すため。上げるときはそこだけ変える)。PR で保存したキャッシュは
 その PR の中でしか使えず、他の PR が使えるのは main の CI が保存した物だけ (merge 後の main の CI が終わってから効く)。
 
 版を上げるとき: `host/Cargo.toml` と `extension/manifest.json` の `version` を揃えて上げ、merge 後に `v<版>` のタグを手で打つ

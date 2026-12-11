@@ -68,6 +68,9 @@ jobs:
     env:
       # タグ (Release) は release (LTO・1 本の codegen で小さく)。PR / main は確かめるだけなので速い ci (Cargo.toml)
       PROFILE: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'ci' }}
+      # 32 ビット・Windows 7 向けの build-std に使う nightly。日付で固定する (毎回入れ直すと std の元のファイルの時刻が変わり、
+      # キャッシュが当たっても std と依存を全部作り直していた)。上げるときはこの 1 か所を変える
+      NIGHTLY: nightly-2026-12-11
     steps:
       - uses: actions/checkout@v4
       # 日本語を含む .ps1 は BOM が無いと Windows PowerShell 5.1 が Shift_JIS で読んで壊れる
@@ -89,11 +92,17 @@ jobs:
           key: ${{ env.PROFILE }}
       # 32 ビット・Windows 7 向け (nightly の build-std) の出力は rust-cache が持たない (std を毎回作り直して 200 秒かかっていた)。
       # 別に持つ。nightly の版が変われば cargo が作り直すだけ
+      # nightly そのもの (rust-src 込み) もキャッシュする: 入れ直さなければ std の元のファイルの時刻が変わらず、上の出力が使える
+      - uses: actions/cache@v4
+        with:
+          path: ~/.rustup/toolchains/${{ env.NIGHTLY }}-x86_64-pc-windows-msvc
+          key: rustup-${{ env.NIGHTLY }}-rust-src
+      # キーに nightly の日付を入れる (actions/cache もキーが当たると保存し直さないので、nightly を上げたら別のキーにする)
       - uses: actions/cache@v4
         with:
           path: target/i686-win7-windows-msvc
-          key: win7-${{ env.PROFILE }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: win7-${{ env.PROFILE }}-
+          key: win7-${{ env.PROFILE }}-${{ env.NIGHTLY }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: win7-${{ env.PROFILE }}-${{ env.NIGHTLY }}-
       - run: cargo build --profile ${{ env.PROFILE }} -p alc-cam-host
       # 32 ビット・Windows 7 の PC (本社の IT点呼の PC 等) 向けの host。Rust の std の Windows 向けは Windows 10 以降なので、
       # tier 3 の i686-win7-windows-msvc を nightly の build-std で作る (0.5.5〜)。
@@ -101,10 +110,10 @@ jobs:
       - name: 32 ビット・Windows 7 向けの host
         shell: pwsh
         run: |
-          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup toolchain install $env:NIGHTLY --profile minimal --component rust-src
           # C のランタイム (VCRUNTIME140.dll・api-ms-win-crt-*) は exe に組み込む (Windows 7 の PC に VC++ の再頒布物が入っているとは限らない)
           $env:RUSTFLAGS = '-C target-feature=+crt-static'
-          cargo +nightly build --profile $env:PROFILE -p alc-cam-host -Z build-std --target i686-win7-windows-msvc
+          cargo "+$env:NIGHTLY" build --profile $env:PROFILE -p alc-cam-host -Z build-std --target i686-win7-windows-msvc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x86\dumpbin.exe" | Select-Object -First 1
