@@ -129,6 +129,11 @@ runner のユーザーに入れ、自己更新の書き換えを真似て `msiex
 どこで失敗しても今の版のまま動く (2 つ目の rename が失敗したら 1 つ目を戻す)。出る先は github.com と `*.githubusercontent.com` の https だけ
 (redirect 先も確かめる)。パネルの「host 更新」に拡張と host の版と結果が出る。
 
+CI の `windows` job は、PR と main では `ci` プロファイル (LTO なし・`codegen-units = 16`) で作り、タグ (Release) だけ `release`
+(LTO・`codegen-units = 1` で小さく) で作る。キャッシュは rust-cache (キーに profile) と、32 ビット・Windows 7 向けの
+`target/i686-win7-windows-msvc` (nightly の build-std の出力。rust-cache は持たない) の 2 つ。PR で保存したキャッシュは
+その PR の中でしか使えず、他の PR が使えるのは main の CI が保存した物だけ (merge 後の main の CI が終わってから効く)。
+
 版を上げるとき: `host/Cargo.toml` と `extension/manifest.json` の `version` を揃えて上げ、merge 後に `v<版>` のタグを手で打つ
 (GITHUB_TOKEN で打ったタグは workflow を起動しない)。タグの CI (`windows` job) が `scripts/pack-release.ps1` で
 `alc-cam-host.exe`・`alc-cam-extension.zip`・`alc-cam.json` と初回用の `alc-cam.msi` を作り、Release に付ける。
@@ -175,23 +180,32 @@ wrangler 4.58 では手元の dev から VPC に繋がらない (preview セッ�
 手元の dev から本物の R2 (`remote = true`) へ 100MB を流すと途中で切れるので、R2 は手元の模擬で確かめる。
 手元のファイルだけで切り出しを試すなら `cargo run -p cam-mp4 --example clip -- 出力 from_ms to_ms start_ms:入力…`。
 
-## IDIS の NVR の録画の取り出し (0.5.8〜)・再生 (0.5.11〜)
+## 録画を見る・MP4 で保存する (管理者の画面から。0.5.11〜)
 
-**TS-NS320W 系の SD 録画 (0.5.13〜)** も同じ画面で見る・保存できる (拠点 PC の host がカメラの SD を LAN の中から読む。
-`docs/host-protocol.md` の「TS-NS320W 系の SD 録画」)。
+管理者 (と運行管理者) の画面の **カメラ一覧のタイル** から、拠点のカメラの録画をその場で見て、範囲を選んで MP4 で手元の PC に保存できる。
+映像も MP4 も、ライブと同じ WebRTC (拠点 PC の host → 管理者のブラウザ、P2P) で届く。サーバーは通らない。
 
-**再生**: 管理者の画面のカメラ一覧で NVR のチャンネル (RTSP の path が `trackID=N`) のカメラを開くと「録画を見る」が出て、
-日と時間を選ぶとその場で録画を見られる (映像は今の WebRTC のまま、その人の分だけ NVR の録画に切り替わる。`docs/host-protocol.md` の「録画の再生」)。
+| 録画の置き場 | 見分け方 | タイルのボタン | 実機で確認 |
+|---|---|---|---|
+| IDIS の NVR (RAY_DR_2208P) | RTSP の path が `trackID=N` | 「録画を見る (CHn)」 | 本社 honsha-1 (再生・保存) |
+| カメラの SD (TS-NS320W 系) | 管理画面 (port 80) の `sdcard.cgi` が読める | 「録画を見る (SD)」 | 本社 |
+| カメラの SD (TS-NA230WP 系) | 同上 (種類のフォルダ `Event`、本体は `playmp4.cgi`) | 「録画を見る (SD)」 | 本社 honsha-kyuyu (再生・保存) |
 
-**取り出し**:
+- **見る**: 日を選ぶと 0〜23 時の録画の有無とシークバー (録画のある時間に色)。時を押す・時刻を入れる・シークバーを離すとそこから再生し、
+  ±1 分で飛べる。切り替わるのは自分の分の映像だけ (同じカメラを見ている他の人はライブのまま)。「ライブに戻る」で戻す
+- **保存**: 「範囲を選んで MP4 で保存…」で窓を開き、開始・終了のシークバー (再生しながら「再生位置を開始に / 終了に」で印) で選ぶ。
+  1 回 2 時間まで。再エンコードなし (SD は音も入る)
+- 資格情報は登録済みのカメラの RTSP の設定をそのまま使う (NVR の DirectIP・カメラの管理画面も同じアカウント)。拠点 PC での設定は要らない
+- SD は 1 本 (約 4 分・約 100MB) を丸ごと落としてから読むので、最初の映像まで少しかかる (その間はくるくると「読み込んでいます」)
+- カメラは答えたのに SD が読めないときは、タイルに「録画: 使えません (理由)」が出る (ログインできない・フォルダの並びが違う等。試した名前も出る)
+- Windows 7 向けの 32 ビット host には入れない
+- 形と中身は [docs/host-protocol.md](docs/host-protocol.md) の「録画の再生」「録画の取り出し」「TS-NS320W 系の SD 録画」
 
-拠点の PC のサイドパネルの「IDIS 録画の取り出し」で、録画のある日 → 時間 × カメラの表 → カメラと時間帯を選んで取り出すと、
-host が NVR から H.264 を受けて MP4 (再エンコードなし) にし、その PC に保存する (既定は `%USERPROFILE%\Videos\IDIS`)。
-NVR の接続先とパスワードは、録画の画面で登録した NVR のチャンネル (カメラの IP = NVR の IP、RTSP の path = `trackID=N`) の
-RTSP の設定をそのまま使う (0.5.10〜。DirectIP は RTSP と同じアカウント)。担当カメラにそのチャンネルがある PC なら、設定なしで使える。
-点呼の画面 (alc-app) の「録画データの取り出し」タブからも同じことができる。Windows 7 向けの 32 ビット host には入れない。形と中身は [docs/host-protocol.md](docs/host-protocol.md) の「IDIS の NVR の録画」。
+### 拠点 PC での取り出し (IDIS、0.5.8〜)
 
-担当カメラに NVR のチャンネルが無い PC で使うときだけ、コマンドプロンプトで設定する (`idis.json`。パスワードは SHA-256 で持つ):
+先に作った口として、拠点 PC のサイドパネルの「IDIS 録画の取り出し」と、点呼の画面 (alc-app) の「録画データの取り出し」タブも残っている
+(MP4 は**その拠点 PC** の `%USERPROFILE%\Videos\IDIS` に保存される)。担当カメラに NVR のチャンネルが無い PC で使うときだけ、
+コマンドプロンプトで設定する (`idis.json`。パスワードは SHA-256 で持つ):
 
 ```bat
 set IDIS_PASSWORD=<NVR のパスワード>
@@ -244,8 +258,8 @@ keepalive の自動応答 (完全一致の ping にだけ pong) を写してい�
 
 ## 未確認・未対応
 
-- IDIS: 参考実装 (非公開の ippoan/idis-rec) で実機 (RAY_DR_2208P、FW 2.2.0) のログインと .h264 の取り出しは確認済み。
-  録画一覧 (月・日)・途切れの飛ばし・MP4 の出力は実機で未確認 (偽の NVR では確認)。拡張のパネルは Windows の実機で未確認
+- 録画: 管理者の画面からの再生・保存は、本社の IDIS の NVR と TS-NA230WP で実機で確認した (2026-12-11)。TS-NS320W の保存
+  (503 の直し、0.5.14〜) と、拠点 PC 側の取り出し (サイドパネル・点呼の画面のタブ) は実機で未確認。SD の録画は書き込み途中の 4 分は見られない
 
 - Windows の実機 (alc-cam.msi の画面と Chrome を開いたままの上書き、host.exe、host の exe と拡張のフォルダの入れ替え。Chrome が読み込んでいるフォルダを rename できるか)。
   入れ替えの手順は `host/src/update.rs` の単体テスト、拡張の読み込み直しは e2e、GitHub の redirect の辿り方は
