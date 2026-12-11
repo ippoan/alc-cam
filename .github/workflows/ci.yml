@@ -90,8 +90,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ env.PROFILE }}
-      # 32 ビット・Windows 7 向け (nightly の build-std) の出力は rust-cache が持たない (std を毎回作り直して 200 秒かかっていた)。
-      # 別に持つ。nightly の版が変われば cargo が作り直すだけ
+      # 32 ビット・Windows 7 向け (nightly の build-std) は別の target ディレクトリ (target-win7) で作り、まるごと別に持つ。
+      # target/ の中で作ると、std の build script (compiler_builtins 等) が target/<profile>/build に置かれ、rust-cache が
+      # 保存の前の掃除で消す (std を知らない)。それが引き金で、キャッシュが当たっても std と依存 148 個を毎回作り直していた
       # nightly そのもの (rust-src 込み) もキャッシュする: 入れ直さなければ std の元のファイルの時刻が変わらず、上の出力が使える
       - uses: actions/cache@v4
         with:
@@ -100,9 +101,9 @@ jobs:
       # キーに nightly の日付を入れる (actions/cache もキーが当たると保存し直さないので、nightly を上げたら別のキーにする)
       - uses: actions/cache@v4
         with:
-          path: target/i686-win7-windows-msvc
-          key: win7-${{ env.PROFILE }}-${{ env.NIGHTLY }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: win7-${{ env.PROFILE }}-${{ env.NIGHTLY }}-
+          path: target-win7
+          key: win7dir-${{ env.PROFILE }}-${{ env.NIGHTLY }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: win7dir-${{ env.PROFILE }}-${{ env.NIGHTLY }}-
       - run: cargo build --profile ${{ env.PROFILE }} -p alc-cam-host
       # 32 ビット・Windows 7 の PC (本社の IT点呼の PC 等) 向けの host。Rust の std の Windows 向けは Windows 10 以降なので、
       # tier 3 の i686-win7-windows-msvc を nightly の build-std で作る (0.5.5〜)。
@@ -113,11 +114,11 @@ jobs:
           rustup toolchain install $env:NIGHTLY --profile minimal --component rust-src
           # C のランタイム (VCRUNTIME140.dll・api-ms-win-crt-*) は exe に組み込む (Windows 7 の PC に VC++ の再頒布物が入っているとは限らない)
           $env:RUSTFLAGS = '-C target-feature=+crt-static'
-          cargo "+$env:NIGHTLY" build --profile $env:PROFILE -p alc-cam-host -Z build-std --target i686-win7-windows-msvc
+          cargo "+$env:NIGHTLY" build --profile $env:PROFILE -p alc-cam-host -Z build-std --target i686-win7-windows-msvc --target-dir target-win7
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x86\dumpbin.exe" | Select-Object -First 1
-          $imports = & $dumpbin.FullName /imports "target/i686-win7-windows-msvc/$env:PROFILE/alc-cam-host.exe" | Out-String
+          $imports = & $dumpbin.FullName /imports "target-win7/i686-win7-windows-msvc/$env:PROFILE/alc-cam-host.exe" | Out-String
           $deny = 'SetProcessDpiAwarenessContext', 'GetSystemTimePreciseAsFileTime', 'ProcessPrng', 'WaitOnAddress', 'WakeByAddressSingle', 'WakeByAddressAll', 'GetTempPath2W', 'api-ms-win-core-synch-l1-2-0', 'VCRUNTIME140', 'api-ms-win-crt-'
           $hit = $deny | Where-Object { $imports -match [regex]::Escape($_) }
           if ($hit) { Write-Host "::error::Windows 7 に無い (入っているとは限らない) 関数・DLL を import しています: $($hit -join ', ')"; exit 1 }
@@ -134,7 +135,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = if ('${{ github.ref }}'.StartsWith('refs/tags/v')) { '${{ github.ref_name }}'.TrimStart('v') } else { (Get-Content -Raw extension/manifest.json | ConvertFrom-Json).version }
-          ./scripts/pack-release.ps1 -Version $ver -Exe64 "target/$env:PROFILE/alc-cam-host.exe" -Exe86 "target/i686-win7-windows-msvc/$env:PROFILE/alc-cam-host.exe"
+          ./scripts/pack-release.ps1 -Version $ver -Exe64 "target/$env:PROFILE/alc-cam-host.exe" -Exe86 "target-win7/i686-win7-windows-msvc/$env:PROFILE/alc-cam-host.exe"
       # 中身の表 (ファイル・HKCU・perUser・NeverOverwrite) と、runner のユーザーに入れて 自己更新の真似 → 修復 → 上げ → 下げ拒否 → 外す
       - name: MSI の検査
         shell: pwsh

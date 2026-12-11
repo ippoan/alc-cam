@@ -11,7 +11,7 @@
 # extension/manifest.json と host/Cargo.toml の版が -Version と揃っていなければ止まる。
 param([Parameter(Mandatory)][string]$Version, [string]$Out = 'dist',
     [string]$Exe64 = 'target/release/alc-cam-host.exe',
-    [string]$Exe86 = 'target/i686-win7-windows-msvc/release/alc-cam-host.exe')
+    [string]$Exe86 = 'target-win7/i686-win7-windows-msvc/release/alc-cam-host.exe')
 
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding $false
