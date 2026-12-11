@@ -177,6 +177,9 @@ wrangler 4.58 では手元の dev から VPC に繋がらない (preview セッ�
 
 ## IDIS の NVR の録画の取り出し (0.5.8〜)・再生 (0.5.11〜)
 
+**TS-NS320W 系の SD 録画 (0.5.13〜)** も同じ画面で見る・保存できる (拠点 PC の host がカメラの SD を LAN の中から読む。
+`docs/host-protocol.md` の「TS-NS320W 系の SD 録画」)。
+
 **再生**: 管理者の画面のカメラ一覧で NVR のチャンネル (RTSP の path が `trackID=N`) のカメラを開くと「録画を見る」が出て、
 日と時間を選ぶとその場で録画を見られる (映像は今の WebRTC のまま、その人の分だけ NVR の録画に切り替わる。`docs/host-protocol.md` の「録画の再生」)。
 

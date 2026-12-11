@@ -68,6 +68,60 @@ pub struct Track {
     pub(crate) stsd: Vec<u8>,
 }
 
+/// H.264 の復号の設定 (`stsd` の `avcC`)。サンプルは `nal_len` バイトの長さ + NAL の並び
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvcConfig {
+    pub nal_len: usize,
+    pub sps: Vec<Vec<u8>>,
+    pub pps: Vec<Vec<u8>>,
+}
+
+impl Track {
+    /// 映像のトラックの `avcC` を読む (H.264 でなければ None)
+    pub fn avc_config(&self) -> Option<AvcConfig> {
+        let at = self.stsd.windows(4).position(|w| w == b"avcC")? + 4;
+        let b = self.stsd.get(at..)?;
+        let nal_len = usize::from(*b.get(4)? & 3) + 1;
+        let mut i = 5;
+        let take = |count_mask: u8, i: &mut usize| -> Option<Vec<Vec<u8>>> {
+            let n = usize::from(*b.get(*i)? & count_mask);
+            *i += 1;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let len = usize::from(u16::from_be_bytes([*b.get(*i)?, *b.get(*i + 1)?]));
+                out.push(b.get(*i + 2..*i + 2 + len)?.to_vec());
+                *i += 2 + len;
+            }
+            Some(out)
+        };
+        let sps = take(0x1f, &mut i)?;
+        let pps = take(0xff, &mut i)?;
+        (!sps.is_empty() && !pps.is_empty()).then_some(AvcConfig { nal_len, sps, pps })
+    }
+
+    /// 1 サンプル (`nal_len` バイトの長さ + NAL の並び) → H.264 Annex B。`key` なら頭に SPS/PPS を付ける
+    pub fn annex_b(cfg: &AvcConfig, sample: &[u8], key: bool) -> Vec<u8> {
+        const SC: [u8; 4] = [0, 0, 0, 1];
+        let mut out = Vec::with_capacity(sample.len() + 64);
+        if key {
+            for p in cfg.sps.iter().chain(&cfg.pps) {
+                out.extend_from_slice(&SC);
+                out.extend_from_slice(p);
+            }
+        }
+        let mut i = 0;
+        while i + cfg.nal_len <= sample.len() {
+            let len = sample[i..i + cfg.nal_len].iter().fold(0usize, |a, &x| a << 8 | usize::from(x));
+            i += cfg.nal_len;
+            let Some(nal) = sample.get(i..i + len) else { break };
+            out.extend_from_slice(&SC);
+            out.extend_from_slice(nal);
+            i += len;
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moov {
     pub tracks: Vec<Track>,
@@ -109,4 +163,43 @@ pub struct Clip {
 /// 時間帯 `[from_ms, to_ms)` を `sources` (開始時刻の昇順) から切り出してつなぐ
 pub fn plan_clip(sources: &[Source<'_>], from_ms: i64, to_ms: i64) -> Result<Clip, Error> {
     write::plan(sources, from_ms, to_ms)
+}
+
+#[cfg(test)]
+mod avc_tests {
+    use super::*;
+
+    fn track_with_stsd(stsd: Vec<u8>) -> Track {
+        Track {
+            kind: Kind::Video,
+            timescale: 90_000,
+            samples: Vec::new(),
+            tkhd: Vec::new(),
+            mdhd: Vec::new(),
+            hdlr: Vec::new(),
+            media_header: Vec::new(),
+            dinf: Vec::new(),
+            stsd,
+        }
+    }
+
+    #[test]
+    fn reads_avcc_and_converts_samples() {
+        // ... avc1 の後ろの avcC: version 1, profile, compat, level, 0xFF (長さ 4 バイト), SPS 1 本, PPS 1 本
+        let mut stsd = b"....stsd....avc1....".to_vec();
+        stsd.extend_from_slice(b"avcC");
+        stsd.extend_from_slice(&[1, 0x42, 0, 0x1e, 0xff, 0xe1, 0, 3, 0x67, 0x42, 0x1e, 1, 0, 2, 0x68, 0xce]);
+        let cfg = track_with_stsd(stsd).avc_config().unwrap();
+        assert_eq!(cfg, AvcConfig { nal_len: 4, sps: vec![vec![0x67, 0x42, 0x1e]], pps: vec![vec![0x68, 0xce]] });
+
+        let sample = [0, 0, 0, 2, 0x65, 0xaa, 0, 0, 0, 1, 0x06];
+        assert_eq!(Track::annex_b(&cfg, &sample, false), [0, 0, 0, 1, 0x65, 0xaa, 0, 0, 0, 1, 0x06]);
+        let key = Track::annex_b(&cfg, &sample, true);
+        assert_eq!(&key[..7], &[0, 0, 0, 1, 0x67, 0x42, 0x1e]);
+        assert_eq!(&key[7..13], &[0, 0, 0, 1, 0x68, 0xce]);
+        // 長さが壊れていたらそこで止める
+        assert_eq!(Track::annex_b(&cfg, &[0, 0, 0, 9, 1], false), Vec::<u8>::new());
+
+        assert_eq!(track_with_stsd(b"mp4a".to_vec()).avc_config(), None);
+    }
 }

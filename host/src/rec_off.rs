@@ -6,6 +6,7 @@ pub enum RecOut {
     Text { viewer_id: String, text: String },
     Frame { viewer_id: String, frame: Frame },
     Live { viewer_id: String },
+    Caps { text: String },
 }
 
 pub struct Rec;
@@ -14,8 +15,8 @@ impl Rec {
     pub fn new(_rtsp_url: &str) -> Option<Rec> {
         None
     }
-    pub fn caps(&self) -> String {
-        String::new()
+    pub fn caps(&self) -> Option<String> {
+        None
     }
     pub fn on_text(&mut self, _viewer_id: &str, _text: &str) -> Option<Option<bool>> {
         None

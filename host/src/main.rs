@@ -49,6 +49,9 @@ mod rec;
 #[cfg(target_vendor = "win7")]
 #[path = "rec_off.rs"]
 mod rec;
+// TS-NS320W 系の SD 録画 (`rec::Backend`、0.5.13〜)
+#[cfg(not(target_vendor = "win7"))]
+mod rec_sd;
 // 録画の再生のテストが使う偽の NVR (cam-idis のテストと同じもの)
 #[cfg(all(test, not(target_vendor = "win7")))]
 #[path = "../../crates/cam-idis/tests/fake/mod.rs"]
@@ -198,7 +201,7 @@ fn main() {
                     out(Out::Peer { viewer_id, ok: false, message, closed: true })
                 }
                 // STUN は待たない: offer は答えが来た後の step が出す (既に見ている人の映像を止めない)
-                Some((rtsp_url, stun)) => match Viewer::new(&viewer_id, rtsp_url, stun, update_caps.clone(), rec.as_ref().map(rec::Rec::caps)) {
+                Some((rtsp_url, stun)) => match Viewer::new(&viewer_id, rtsp_url, stun, update_caps.clone(), rec.as_ref().and_then(rec::Rec::caps)) {
                     Ok(v) => {
                         // 同じ viewer_id の入り直しなら前の分は畳まれる (見る側の前の PeerConnection は consent が切れて failed になる。診断に残す)
                         if hub.contains(&viewer_id) {
@@ -416,6 +419,15 @@ fn main() {
                     }
                     rec::RecOut::Live { viewer_id } => {
                         hub.set_rec(&viewer_id, false, now);
+                    }
+                    // SD の一覧が読めた: 居る人に caps を送り、以後の caps (hello の送り直し) にも入れる
+                    rec::RecOut::Caps { text } => {
+                        for viewer_id in hub.ids() {
+                            if let Some(v) = hub.get_mut(&viewer_id) {
+                                v.set_rec_caps(&text);
+                                v.send_ptz(&text);
+                            }
+                        }
                     }
                 }
             }
