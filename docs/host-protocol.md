@@ -347,3 +347,22 @@ NVR の宛先・ユーザー名・パスワードはこのカメラの RTSP の 
 | host → 見る側 | `{"type":"rec","event":"error","message":"…"}` | 一覧の失敗・読めない頼み |
 
 時刻は NVR の時計 (`YYYY-MM-DD HH:MM:SS`)。0.5.10 までの host は `rec` を知らず黙って捨てる (`caps` も出さないので見る側はボタンを出さない)。
+
+### 録画の取り出し (MP4 を見る側へ、0.5.12〜)
+
+同じデータチャネルで、指定の時間帯を MP4 にして見る側へ直接送る (管理者の手元に保存する)。host は NVR から MP4 を一時フォルダに作り
+(`cam_idis::fetch::fetch`。途切れは飛ばす)、できたら見出し (テキスト) → 中身 (バイナリ 16KB ずつ) → 終わり (テキスト) の順に流す。
+SCTP に空きがある分だけ送り、受け取られなかった 1 通は次の巡に送り直す (`rec::Rec::pump`。映像の巡を止めないよう 1 巡 512KB まで)。
+見る人ごとに 1 本 (新しく頼むと前のは止める)。1 回 2 時間まで。離れる・取り消すと一時ファイルを消す。
+
+| 向き | 形 | いつ |
+|---|---|---|
+| 見る側 → host | `{"type":"rec","action":"download","from":"2026-12-10T12:00","to":"2026-12-10T12:05"}` | 取り出しを頼む → `{"type":"rec","event":"dl","state":"fetching","from","to","frames":0,"bytes":0}` |
+| host → 見る側 | `{"type":"rec","event":"dl","state":"fetching","time","frames","bytes"}` | NVR から読んでいる途中 (約 1 秒分ごと) |
+| host → 見る側 | `{"type":"rec","event":"dl","state":"sending","name":"CH1_20261210-120000_20261210-120500.mp4","size":1234567,"first","last","frames","gaps"}` | 作り終えた。この後にバイナリの中身が `size` バイト続く |
+| host → 見る側 | (バイナリ) | MP4 の中身 (16KB ずつ、順に) |
+| host → 見る側 | `{"type":"rec","event":"dl","state":"done"}` | 中身を送り終えた。見る側は組み立てて保存する |
+| host → 見る側 | `{"type":"rec","event":"dl","state":"error","message":"…"}` | 失敗・取り消し (`取り消しました`) |
+| 見る側 → host | `{"type":"rec","action":"download_cancel"}` | 取り出しを止める |
+
+0.5.11 までの host は `download` を知らず `{"type":"rec","event":"error"}` を返す。

@@ -419,6 +419,12 @@ fn main() {
                     }
                 }
             }
+            // 取り出した MP4 を、SCTP に空きがある分だけ流す
+            for viewer_id in r.sending() {
+                if let Some(v) = hub.get_mut(&viewer_id) {
+                    r.pump(&viewer_id, &mut |binary, data| v.try_send_ptz(binary, data));
+                }
+            }
         }
         // 画面共有のポインタ: 間引いた move を動かし、3 秒 move が無ければ区切る
         pointer.poll(now, &mut |message| out(Out::Log { message }));

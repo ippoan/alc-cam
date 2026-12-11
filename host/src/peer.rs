@@ -353,6 +353,11 @@ impl Viewer {
             let _ = ch.write(false, text.as_bytes());
         }
     }
+
+    /// データチャネル `ptz` へ 1 通 (録画の取り出しの中身など)。SCTP に空きが無い・開いていなければ false (送り直す側が持ち越す)
+    pub fn try_send_ptz(&mut self, binary: bool, data: &[u8]) -> bool {
+        self.ptz.and_then(|id| self.rtc.channel(id)).is_some_and(|mut ch| ch.write(binary, data).unwrap_or(false))
+    }
 }
 
 /// UDP を 1 つ読んだ結果 (`Viewer::recv`)
