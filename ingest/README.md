@@ -40,14 +40,7 @@ POST  /api/cam-clips/auto-run                 {} か {"camera_id": "...", "date"
 GET   /api/cam-clips/clips/<tenant>/<camera_id>/20261023T125800_20261023T125930.mp4   (Range 対応 = シークできる。他テナントのキーは 404)
 GET   /api/cam-clips/events?camera_id=<uuid>&date=2026-10-23   (JST の 1 日)
 → 200 [{"source_table", "source_id", "kind", "occurred_at", "device_id", "is_dev", "clip": {"clip_id", "key", "status", "error"} | null}]
-POST  /api/cam-clips/legacy-alc              運行管理者席の鍵だけ {"folder": "tdata" | "tdata_old", "date": "YYYYMMDD", "data": "<base64>"} → 200 {"ok": true}
-GET   /api/cam-clips/legacy-alc              運行管理者席の鍵と管理者 → {"files": [{device_id, folder, date, uploaded_at, data}]} (JST の今日を含む 7 日分)
 ```
-
-- 旧アルコール検知機の記録 (`/legacy-alc`。Refs ippoan/alc-app#1114): 検知機の PC の画面が拡張から読んだファイルを、R2 の
-  `legacy-alc/<tenant>/<device_id>/<folder>/<date>` に base64 の文字列のまま置く (同じキーは上書き。DB には繋がない)。`device_id` は
-  鍵の端末 (`X-Device-Id`) で、無ければ 401・`/` や `..` を含むなど形が違えば 400。`date` は実在する日付、`data` は標準の base64 で
-  解いて 32KB まで。古い分は R2 の lifecycle rule (頭 `legacy-alc/`) が消す (Worker は消さない)。氏名が入るのでログに出さない
 
 - RTSP の接続先 (拠点 PC の配信が繋ぐ先。migration 188): `lan_ip` はプライベートの IPv4 (10/8・172.16/12・192.168/16) だけ、
   `rtsp_port` は 1〜65535 (既定 554)、`rtsp_path` は先頭の `/` を落として保存 (英数と `/ _ - . ? = &`、200 文字まで、`..` 不可)。
@@ -99,12 +92,11 @@ GET   /api/cam-clips/legacy-alc              運行管理者席の鍵と管理�
   カメラの IP は Cloudflare の VPC Service の側に在り、repo にも DB にも無い
 - 外から直接は届かない (workers_dev / route なし。`ingest/scripts/check-exposure.sh` が CI で検査)。auth-worker の振り分け表
   `ALC_BINDING_ROUTES` から届き、JWT の検証は auth-worker が済ませる。Worker が受ける呼び手は 3 つで、それ以外は 403:
-  - 管理者のログイン (画面用の proxy、`X-User-Role: admin`) — 全部の口 (旧検知機の記録を置く `POST /legacy-alc` だけは 403)
-  - 運行管理者席の鍵 (端末用の proxy、`X-Device-Role: device-tenko-manager`) — 読み取りと、書き込みは `POST /legacy-alc` の 1 本だけ: 遠隔点呼の画面が乗務員の
-    端末からカメラを引く `GET /cameras`、運行管理者の画面の「拠点カメラの録画」が使う `GET /events` と `GET /clips/...` (再生)、
-    点呼の詳細が使う `GET /tenko-identity`、旧検知機の記録の `GET /legacy-alc` と `POST /legacy-alc`。
+  - 管理者のログイン (画面用の proxy、`X-User-Role: admin`) — 全部の口
+  - 運行管理者席の鍵 (端末用の proxy、`X-Device-Role: device-tenko-manager`) — 読み取りの 3 口だけ: 遠隔点呼の画面が乗務員の
+    端末からカメラを引く `GET /cameras`、運行管理者の画面の「拠点カメラの録画」が使う `GET /events` と `GET /clips/...` (再生)。
     切り出し・自動切り出しの実行・カメラの編集・端末の候補・鍵の状態は 403。auth-worker 側でも席の許可表 (`TENKO_MANAGER_ROUTES`)
-    で口を絞る
+    がこの GET 3 本だけを通す
   - 拠点 PC の配信の鍵 (端末用の proxy、`X-Device-Role: device-cam-host`。CoreS3 署名の usage `cam-host`) — `GET /cameras/mine`
     だけ。他の口は 403。端末は `X-Device-Id` (鍵の JWT の sub、`alarm:<fingerprint>`) で、無ければ 401・200 文字超は 400
 

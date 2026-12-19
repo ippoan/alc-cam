@@ -102,7 +102,7 @@ NVR の接続先とパスワードは、拡張が担当カメラのうち NVR �
 ## `legacy_alc_read` (0.5.18〜)
 
 旧アルコール検知機の PC で、検知機が書いた測定の記録 (`<dir>/tdata/YYYYMMDD.dat` と `<dir>/tdata_old/YYYYMMDD.dat`) の直近 7 日分を
-読んで返す (Refs ippoan/alc-app#1114)。拡張はこのためだけに host を 1 回起動し、答えが来たら切る。保存はしない (するのは呼び手の画面)。
+読んで返す (Refs ippoan/alc-app#1114)。拡張はこのためだけに host を 1 回起動し、答えが来たら切る。ファイルはどこにも保存せず、呼び手の画面が表にして、見ている別の PC へ返す。
 Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
 
 ```json

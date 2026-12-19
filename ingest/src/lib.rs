@@ -6,7 +6,7 @@
 //!                                       └▶ R2 `clips/<tenant>/<camera_id>/<開始>_<終了>.mp4`
 //!
 //! 口 (path は `PUBLIC_PATH_PREFIX` = `/api/cam-clips` を剥がした後。中身は api/ の `cam_ingest_api`):
-//! - `GET /cameras`・`POST /cameras`・`PATCH /cameras/{id}` — カメラの台帳 (alc_api.cameras)。運行管理者席の鍵は `GET /cameras` だけ (この 3 つの中では)
+//! - `GET /cameras`・`POST /cameras`・`PATCH /cameras/{id}` — カメラの台帳 (alc_api.cameras)。運行管理者席の鍵は `GET /cameras` だけ
 //!   (応答は `id`・`name`・`device_ids`)。宛先 (`vpc_binding`、
 //!   VPC Service の binding 名。DB の列は `rec_ip`) を書けるのは `X-User-Developer: 1` (開発者の Google ログイン) のときだけ
 //! - `GET /cameras/mine` — 拠点 PC の配信の鍵 (`X-Device-Role: device-cam-host`) だけ。鍵の端末 (`X-Device-Id`) が映すカメラの
@@ -15,8 +15,6 @@
 //! - `POST /clips` に `{"camera_id": "...", "from": "...", "to": "..."}` (ISO 8601。時差が無ければ JST)
 //! - `GET /clips/<tenant>/<camera_id>/<開始>_<終了>.mp4` で取り出す (Range 対応 = シークできる)
 //! - `GET /events?camera_id=<uuid>&date=YYYY-MM-DD` — そのカメラの JST の 1 日のイベントと、切り出し済みならその clip
-//! - `POST /legacy-alc` に `{"folder", "date", "data"}`・`GET /legacy-alc` — 旧アルコール検知機の記録を R2
-//!   `legacy-alc/<tenant>/<device_id>/<folder>/<YYYYMMDD>` に置く・7 日分を読む (DB に繋がない)。置けるのは運行管理者席の鍵だけ
 //!
 //! cron (wrangler.toml の `[triggers]`、1 時間ごと): 結び付けた端末のイベントの前後 10 秒を自動で切り出す (src/auto.rs)
 //!
@@ -123,11 +121,6 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     };
     let result = match op {
         Op::GetClip { key } => return get_clip(&env, &req, key).await,
-        Op::PutLegacyAlc { key, data } => {
-            env.bucket("RECORDINGS")?.put(key, data).execute().await?;
-            return json(200, &serde_json::json!({ "ok": true }));
-        }
-        Op::ListLegacyAlc => return list_legacy_alc(&env, caller.tenant).await,
         Op::CreateClip { camera_id, from_ms, to_ms } => create_clip(&env, &caller, camera_id, from_ms, to_ms).await,
         Op::AutoRun { camera_id, range } => auto_run(&env, &caller, camera_id, range).await,
         op => run(&env, &caller, op).await,
@@ -266,36 +259,6 @@ async fn get_clip(env: &Env, req: &Request, key: String) -> Result<Response> {
     // R2 の本文を JS の stream のまま渡す (Rust を通すと CPU を使ううえ Content-Length が落ちて chunked になる)
     let body = obj.body().ok_or("本文が読めません")?.response_body()?;
     Ok(Response::from_body(body)?.with_status(status).with_headers(headers))
-}
-
-/// `GET /legacy-alc`: 呼び手のテナントの旧検知機の記録の、今日 (JST) を含む 7 日分。中身は置いたときの base64 のまま
-async fn list_legacy_alc(env: &Env, tenant: Uuid) -> Result<Response> {
-    let bucket = env.bucket("RECORDINGS")?;
-    let now_ms = js_sys::Date::now() as i64;
-    let mut found = Vec::new();
-    let mut cursor: Option<String> = None;
-    loop {
-        let mut list = bucket.list().prefix(cam_ingest_api::legacy_alc_prefix(tenant));
-        if let Some(c) = cursor.take() {
-            list = list.cursor(c);
-        }
-        let page = list.execute().await?;
-        found.extend(page.objects().iter().map(|o| o.key()).filter_map(|k| Some((cam_ingest_api::parse_legacy_alc_key(tenant, &k, now_ms)?, k))));
-        cursor = page.cursor().filter(|_| page.truncated());
-        if cursor.is_none() {
-            break;
-        }
-    }
-    let bucket = &bucket;
-    let files = futures_util::future::try_join_all(found.into_iter().map(|((device_id, folder, date), key)| async move {
-        // 一覧のあとに lifecycle rule が消したものは飛ばす
-        let Some(obj) = bucket.get(key).execute().await? else { return Ok(None) };
-        let uploaded_at = jst_iso(obj.uploaded().as_millis() as i64);
-        let data = obj.body().ok_or("本文が読めません")?.text().await?;
-        Ok::<_, worker::Error>(Some(serde_json::json!({ "device_id": device_id, "folder": folder, "date": date, "uploaded_at": uploaded_at, "data": data })))
-    }))
-    .await?;
-    json(200, &serde_json::json!({ "files": files.into_iter().flatten().collect::<Vec<_>>() }))
 }
 
 /// `bytes=a-b` / `bytes=a-` を (先頭, 末尾) に。外れたものは None (全体を返す)
