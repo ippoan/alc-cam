@@ -43,6 +43,9 @@
 // 点呼の PWA の「録画データの取り出し」から {type:'cam_idis', action} (0.5.9〜) が来る。このためだけに host を起動し
 // (カメラの host とは別)、一覧と取り出しを頼む。接続先と資格情報は host の idis.json にだけある。lib/idis.js
 //
+// 旧アルコール検知機の記録 (0.5.18〜): 検知機の PC で開いた alc の画面が {type:'legacy_alc_read', dir} で頼む。このためだけに host を
+// 起動して直近 7 日分のファイルを読み、そのまま返す (保存するのは画面)。Chrome 109・担当カメラの無い PC で使う。docs/extension-messages.md
+//
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
 // 配信中なら動いている host へ、そうでなければ (停止・待機・担当カメラ待ち) 確認のためだけに起動し、答えが来たら切る。
 // host は自分の exe と、この拡張のフォルダ (%LOCALAPPDATA%\alc-cam\extension、見る人が居ない時だけ) を Release の版に入れ替える。
@@ -645,6 +648,36 @@ function sendPointer(viewerId, pointer) {
   return 'pointer-host';
 }
 
+// ---- 旧アルコール検知機の記録 ----------------------------------------------
+
+const LEGACY_ALC_TIMEOUT_MS = 10_000;
+
+/** host を 1 回だけ起動して、dir の下の tdata・tdata_old の直近 7 日分を読む。答えが来たら切る */
+async function readLegacyAlc(dir) {
+  if (typeof dir !== 'string' || !dir.trim() || dir.length > 500) return { ok: false, error: 'フォルダは 1〜500 文字で指定してください' };
+  return new Promise((resolve) => {
+    const id = crypto.randomUUID();
+    const port = chrome.runtime.connectNative(HOST_NAME);
+    const finish = (r) => {
+      clearTimeout(timer);
+      port.disconnect();
+      resolve(r);
+    };
+    // 0.5.17 までの host は知らない要求に log しか返さない
+    const timer = setTimeout(
+      () => finish({ ok: false, error: 'host から答えがありません。host が古いかもしれません。host を更新してください' }),
+      LEGACY_ALC_TIMEOUT_MS,
+    );
+    port.onMessage.addListener((m) => {
+      if (m.id !== id) return;
+      if (m.type === 'legacy_alc_files') finish({ ok: true, files: m.files, skipped: m.skipped });
+      if (m.type === 'legacy_alc_error') finish({ ok: false, error: m.message });
+    });
+    port.onDisconnect.addListener(() => finish({ ok: false, error: `host に繋がりません: ${chrome.runtime.lastError?.message ?? 'host が終了しました'}` }));
+    port.postMessage({ type: 'legacy_alc_read', id, dir });
+  });
+}
+
 async function onExternal(msg, sender) {
   // 鍵 (parseTokenMessage が origin も確かめる)
   const t = parseTokenMessage(msg, sender);
@@ -658,6 +691,7 @@ async function onExternal(msg, sender) {
     const p = parsePointerMessage(msg, sender);
     return p ? { ok: true, via: sendPointer(p.viewerId, p.pointer) } : { ok: false, error: 'pointer' };
   }
+  if (msg?.type === 'legacy_alc_read') return readLegacyAlc(msg.dir);
   if (msg?.type === 'cam_status') return { ok: true, status: await snapshot() };
   // IDIS の NVR の録画 (0.5.9〜。パネルの欄と同じ idisRequest)。Windows 7 (サイドパネルの無い Chrome) では使わない
   if (msg?.type === 'cam_idis') {

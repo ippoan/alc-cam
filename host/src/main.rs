@@ -7,8 +7,9 @@
 //!                   update_check   (自己更新。見る人が居ない時は拡張がこれだけのために起動する)
 //!                   pointer        (画面共有の見る側のポインタ。カメラの host が居なければ拡張がこれだけのために起動する)
 //!                   idis_list / idis_list_day / idis_fetch / idis_cancel   (IDIS の NVR の録画。`idis`。拡張がこれだけのために起動する)
+//!                   legacy_alc_read   (旧アルコール検知機のファイル。`legacy_alc`。拡張がこれだけのために起動する)
 //!   拡張 ◀─stdout── ready / sdp_offer / camera / peer / log / update / restart
-//!                   idis_days / idis_hours / idis_progress / idis_done / idis_error
+//!                   idis_days / idis_hours / idis_progress / idis_done / idis_error / legacy_alc_files / legacy_alc_error
 //!
 //! 首振りは映像と同じ PeerConnection のデータチャネル `ptz` で見る側から直接届き、カメラの管理画面 (HTTP) へ送る
 //! (`ptz`。拡張は関わらない)。
@@ -56,6 +57,8 @@ mod rec_sd;
 #[cfg(all(test, not(target_vendor = "win7")))]
 #[path = "../../crates/cam-idis/tests/fake/mod.rs"]
 mod fake_nvr;
+// 旧アルコール検知機のファイル (0.5.18〜)。使うのは Windows 7 の PC なので、どの向けにも入れる
+mod legacy_alc;
 mod lock;
 mod native;
 mod peer;
@@ -259,6 +262,7 @@ fn main() {
                     i.cancel(&id);
                 }
             }
+            Some(Ok(In::LegacyAlcRead { id, dir })) => out(legacy_alc::answer(id, &dir)),
         }
         if let Some(i) = &idis {
             while let Ok(m) = i.rx.try_recv() {
