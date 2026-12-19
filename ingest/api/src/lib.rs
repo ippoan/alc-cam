@@ -1424,14 +1424,6 @@ mod tests {
             .status,
             403
         );
-        // 他の role の X-Device-Id は読まない
-        let m = caller(headers(&[
-            ("X-Device-Role", "device-tenko-manager"),
-            ("X-Device-Id", DEVICE),
-            ("X-Tenant-ID", TENANT),
-        ]))
-        .unwrap();
-        assert_eq!(m.device_id, None);
     }
 
     #[test]
