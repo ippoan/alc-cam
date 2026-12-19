@@ -15,6 +15,7 @@
 | `{ type: 'cam_pointer', viewer_id, pointer }` | `{ ok, via }` | 0.5.2〜 |
 | `{ type: 'cam_idis', action, ... }` | `{ ok, ... }` / `{ ok: false, error }` | 0.5.9〜 |
 | `{ type: 'legacy_alc_read', dir }` | `{ ok: true, files, skipped }` / `{ ok: false, error }` | 0.5.18〜 |
+| `{ type: 'legacy_alc_pick', dir }` | `{ ok: true, dir }` / `{ ok: false, error }` | 0.5.20〜 |
 
 0.4.1 までの拡張は `cam_status` / `cam_control` に `{ ok: false }` を返す。拡張が無い・止まっているときは
 callback で `chrome.runtime.lastError` が立つ (呼び手は「拡張が見つかりません」として扱う)。
@@ -116,5 +117,19 @@ Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
 - `folder` は `tdata` / `tdata_old` / `.` (`dir` の直下、0.5.19〜)。列の並びはフォルダごとに違いうるので、呼び手が見分ける。
   `.` では同じ日の `.dat` と `.datr` が両方在れば、`folder`・`date` の同じ 2 件になる (重なりは呼び手が畳む)
 - `data` は Shift_JIS のファイルそのもの。読む範囲と `skipped` の決まりは `docs/host-protocol.md` の「旧アルコール検知機の記録」
-- 10 秒答えが無ければ `{ ok: false, error: '…host を更新してください' }` (0.5.17 までの host は知らない要求に `log` しか返さない)
+- 要求を知らない 0.5.17 までの host には `{ ok: false, error: '…host を更新してください' }`。10 秒答えが無ければ `{ ok: false, error }`
+  (共有フォルダの相手の PC が動いていないとき等)
 - 0.5.17 までの拡張は `{ ok: false, error: 'unknown' }` を返す
+
+## `legacy_alc_pick` (0.5.20〜)
+
+`legacy_alc_read` に渡すフォルダを、この PC の Windows のフォルダ選択の窓で選んでもらう (場所の文字列が要るので、ブラウザの
+`showDirectoryPicker` は使えない)。窓は host が最前面に出す。選ぶだけで、中は読まず、何も保存しない。
+
+- `dir` は最初に開く場所 (500 文字まで。空・省略でよい)
+- 選べば `{ ok: true, dir: '選んだ場所' }`、取り消しは `{ ok: true, dir: null }`。ネットワークの場所は `\\サーバー\共有\…` の形
+- 窓は PC で 1 つだけ。開いている間の次の要求は `{ ok: false, error }`
+- 4 分半選ばなければ窓を閉じて取り消しと同じ (`dir: null`)。呼び手の待ちは 5 分で足りる。5 分ちょうどにしないのは、Chrome が 1 件の処理が
+  5 分を超えた service worker を止めるため
+- 頼んだ画面のタブが閉じたら窓も閉じる (画面の読み込み直しでは閉じない)
+- 0.5.19 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.19 までの host は `{ ok: false, error: '…host を更新してください' }`

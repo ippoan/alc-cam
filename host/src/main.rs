@@ -7,9 +7,11 @@
 //!                   update_check   (自己更新。見る人が居ない時は拡張がこれだけのために起動する)
 //!                   pointer        (画面共有の見る側のポインタ。カメラの host が居なければ拡張がこれだけのために起動する)
 //!                   idis_list / idis_list_day / idis_fetch / idis_cancel   (IDIS の NVR の録画。`idis`。拡張がこれだけのために起動する)
-//!                   legacy_alc_read   (旧アルコール検知機のファイル。`legacy_alc`。拡張がこれだけのために起動する)
+//!                   legacy_alc_read / legacy_alc_pick   (旧アルコール検知機のファイルを読む・フォルダを選ぶ窓を出す。`legacy_alc`・
+//!                   `legacy_pick`。拡張がこれだけのために起動する)
 //!   拡張 ◀─stdout── ready / sdp_offer / camera / peer / log / update / restart
-//!                   idis_days / idis_hours / idis_progress / idis_done / idis_error / legacy_alc_files / legacy_alc_error
+//!                   idis_days / idis_hours / idis_progress / idis_done / idis_error / legacy_alc_files / legacy_alc_picked /
+//!                   legacy_alc_error
 //!
 //! 首振りは映像と同じ PeerConnection のデータチャネル `ptz` で見る側から直接届き、カメラの管理画面 (HTTP) へ送る
 //! (`ptz`。拡張は関わらない)。
@@ -59,6 +61,7 @@ mod rec_sd;
 mod fake_nvr;
 // 旧アルコール検知機のファイル (0.5.18〜)。使うのは Windows 7 の PC なので、どの向けにも入れる
 mod legacy_alc;
+mod legacy_pick;
 mod lock;
 mod native;
 mod peer;
@@ -91,7 +94,8 @@ const MAX_WAIT: Duration = Duration::from_millis(5);
 /// 見る人が居ないときに stdin を待つ時間。RTSP を張っている間はフレームを溜めない (GOP を新しく保つ) よう短く
 const IDLE_WAIT_RTSP: Duration = Duration::from_millis(20);
 const IDLE_WAIT: Duration = Duration::from_millis(500);
-const IDLE_WAIT_IDIS: Duration = Duration::from_millis(100);
+/// 別スレッド (録画の取り出し・フォルダを選ぶ窓) の答えを待っているとき
+const IDLE_WAIT_BUSY: Duration = Duration::from_millis(100);
 
 fn main() {
     // `alc-cam-host idis-setup …` 等 (人が打つ。Chrome からの起動の引数は拡張の origin)
@@ -154,6 +158,8 @@ fn main() {
     let mut pointer = pointer::Pointer::default();
     // IDIS の NVR の録画 (最初の idis_* で起動する。1 件ずつ別スレッド)
     let mut idis: Option<idis::Idis> = None;
+    // 旧検知機のフォルダを選ぶ窓 (開いている間だけ)
+    let mut pick: Option<legacy_pick::Pick> = None;
     // このカメラの録画の再生 (NVR のチャンネルのときだけ。config で決まる)
     let mut rec: Option<rec::Rec> = None;
 
@@ -167,7 +173,7 @@ fn main() {
             // ポインタが出ている間は、間引いた move と 3 秒の非表示を遅らせない
             (true, false) if pointer.is_active() => cam_pointer::MAX_RATE,
             // 録画の取り出し中は途中経過を遅らせない
-            (true, false) if idis.as_ref().is_some_and(|i| i.is_busy()) => IDLE_WAIT_IDIS,
+            (true, false) if pick.is_some() || idis.as_ref().is_some_and(|i| i.is_busy()) => IDLE_WAIT_BUSY,
             (true, false) => IDLE_WAIT,
         };
         let msg = match rx.recv_timeout(wait) {
@@ -263,6 +269,14 @@ fn main() {
                 }
             }
             Some(Ok(In::LegacyAlcRead { id, dir })) => out(legacy_alc::answer(id, &dir)),
+            Some(Ok(In::LegacyAlcPick { id, dir })) => match legacy_pick::Pick::start(id.clone(), dir) {
+                Ok(p) => pick = Some(p),
+                Err(message) => out(Out::LegacyAlcError { id, message }),
+            },
+        }
+        if let Some(m) = pick.as_ref().and_then(|p| p.poll(Instant::now())) {
+            pick = None;
+            out(m);
         }
         if let Some(i) = &idis {
             while let Ok(m) = i.rx.try_recv() {

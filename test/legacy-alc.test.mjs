@@ -1,4 +1,4 @@
-// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}) と、worker の起き直しをまたぐ状態の単体テスト。chrome を偽物にして background.js をそのまま読み込む:
+// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'}) と、worker の起き直しをまたぐ状態の単体テスト。chrome を偽物にして background.js をそのまま読み込む:
 //
 //   node --test test/legacy-alc.test.mjs      (npm install は要らない)
 //
@@ -8,8 +8,8 @@ import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
 
 const event = () => {
-  const fns = [];
-  return { addListener: (f) => fns.push(f), emit: (...a) => fns.forEach((f) => f(...a)) };
+  const fns = new Set();
+  return { addListener: (f) => fns.add(f), removeListener: (f) => fns.delete(f), emit: (...a) => [...fns].forEach((f) => f(...a)), count: () => fns.size };
 };
 const area = (stored = {}) => ({ get: async () => structuredClone(stored), set: async (v) => void Object.assign(stored, structuredClone(v)), remove: async () => {} });
 // 前の worker が書いた状態
@@ -21,6 +21,7 @@ globalThis.chrome = {
   action: { setPopup: async () => {}, setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
   alarms: { get: async () => ({}), create: () => {}, clear: async () => {}, onAlarm: event() },
   storage: { local: area(), session: area(session), onChanged: event() },
+  tabs: { onRemoved: event() },
   runtime: {
     id: 'test',
     lastError: undefined,
@@ -41,7 +42,7 @@ globalThis.chrome = {
 await import('../extension/background.js');
 
 const ORIGIN = 'https://alc.ippoan.org';
-const ask = (msg, origin = ORIGIN) => new Promise((resolve) => onMessageExternal.emit(msg, { origin }, resolve));
+const ask = (msg, origin = ORIGIN) => new Promise((resolve) => onMessageExternal.emit(msg, { origin, tab: { id: 7 } }, resolve));
 const tick = () => new Promise((r) => setImmediate(r));
 
 beforeEach(() => {
@@ -82,21 +83,35 @@ test('host の失敗をそのまま返す', async () => {
   assert.equal(ports[0].closed, 1);
 });
 
-test('古い host (log しか返さない) は 10 秒で諦めて更新を促す', async () => {
+test('古い host (要求を知らず log を返す) には、待たずに更新を促す', async () => {
+  for (const type of ['legacy_alc_read', 'legacy_alc_pick']) {
+    ports = [];
+    const answer = ask({ type, dir: 'C:\\x' });
+    await tick();
+    ports[0].onMessage.emit({ type: 'ready', version: '0.5.17' });
+    ports[0].onMessage.emit({ type: 'log', message: '読めないメッセージ: unknown variant' });
+    const r = await answer;
+    assert.equal(r.ok, false);
+    assert.match(r.error, /host を更新してください/);
+    assert.equal(ports[0].closed, 1);
+  }
+  assert.equal(session.status.hostVersion, '0.5.17');
+});
+
+test('読む答えが 10 秒来なければ諦める', async () => {
   mock.timers.enable({ apis: ['setTimeout'] });
   try {
     let got;
     const answer = ask({ type: 'legacy_alc_read', dir: 'C:\\x' }).then((r) => (got = r));
     await tick();
-    ports[0].onMessage.emit({ type: 'ready', version: '0.5.17' });
-    ports[0].onMessage.emit({ type: 'log', message: '読めないメッセージ' });
+    ports[0].onMessage.emit({ type: 'ready', version: '0.5.20' });
     mock.timers.tick(9_999);
     await tick();
     assert.equal(got, undefined);
     mock.timers.tick(1);
     await answer;
     assert.equal(got.ok, false);
-    assert.match(got.error, /host を更新してください/);
+    assert.match(got.error, /共有フォルダ/);
     assert.equal(ports[0].closed, 1);
   } finally {
     mock.timers.reset();
@@ -120,7 +135,56 @@ test('dir の形が違えば host を起動しない', async () => {
   assert.equal(ports.length, 0);
 });
 
+test('フォルダを選ぶ窓: 選んだ場所・取り消しを返す', async () => {
+  for (const [sent, dir] of [['C:\\x', '\\\\server\\share\\x'], ['', null], [undefined, null]]) {
+    ports = [];
+    const answer = ask({ type: 'legacy_alc_pick', dir: sent });
+    await tick();
+    const [port] = ports;
+    const [{ id, ...msg }] = port.sent;
+    assert.deepEqual(msg, { type: 'legacy_alc_pick', dir: sent ?? '' });
+    port.onMessage.emit({ type: 'legacy_alc_picked', id, dir });
+    assert.deepEqual(await answer, { ok: true, dir });
+    assert.equal(port.closed, 1);
+  }
+  assert.equal(chrome.tabs.onRemoved.count(), 0);
+});
+
+test('フォルダを選ぶ窓: host の時間切れ (4 分半) より長く、worker が止められる 5 分より短く待つ', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let got;
+    const answer = ask({ type: 'legacy_alc_pick', dir: '' }).then((r) => (got = r));
+    await tick();
+    mock.timers.tick(270_000 + 5_000);
+    await tick();
+    assert.equal(got, undefined);
+    mock.timers.tick(15_000);
+    await answer;
+    assert.equal(got.ok, false);
+    assert.equal(ports[0].closed, 1);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('フォルダを選ぶ窓: 頼んだ画面のタブが閉じたら host を切る', async () => {
+  const answer = ask({ type: 'legacy_alc_pick', dir: '' });
+  await tick();
+  chrome.tabs.onRemoved.emit(8);
+  assert.equal(ports[0].closed, 0);
+  chrome.tabs.onRemoved.emit(7);
+  assert.equal((await answer).ok, false);
+  assert.equal(ports[0].closed, 1);
+});
+
+test('フォルダを選ぶ窓: dir の形が違えば host を起動しない', async () => {
+  for (const dir of [null, 5, {}, 'a'.repeat(501)]) assert.equal((await ask({ type: 'legacy_alc_pick', dir })).ok, false);
+  assert.equal(ports.length, 0);
+});
+
 test('alc の画面以外からは受けない', async () => {
+  assert.deepEqual(await ask({ type: 'legacy_alc_pick', dir: '' }, 'https://example.com'), { ok: false, error: 'origin' });
   assert.deepEqual(await ask({ type: 'legacy_alc_read', dir: 'C:\\x' }, 'https://example.com'), { ok: false, error: 'origin' });
   assert.equal(ports.length, 0);
 });
