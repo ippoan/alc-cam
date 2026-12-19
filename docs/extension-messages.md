@@ -14,6 +14,7 @@
 | `{ type: 'cam_control', action }` | `{ ok, message, status }` | 0.4.2〜 |
 | `{ type: 'cam_pointer', viewer_id, pointer }` | `{ ok, via }` | 0.5.2〜 |
 | `{ type: 'cam_idis', action, ... }` | `{ ok, ... }` / `{ ok: false, error }` | 0.5.9〜 |
+| `{ type: 'legacy_alc_read', dir }` | `{ ok: true, files, skipped }` / `{ ok: false, error }` | 0.5.18〜 |
 
 0.4.1 までの拡張は `cam_status` / `cam_control` に `{ ok: false }` を返す。拡張が無い・止まっているときは
 callback で `chrome.runtime.lastError` が立つ (呼び手は「拡張が見つかりません」として扱う)。
@@ -97,3 +98,20 @@ NVR の接続先とパスワードは、拡張が担当カメラのうち NVR �
 - 呼び手は `fetch` のあと `status` を 1 秒ごとに聞いて途中経過を出す (取り出しは拡張の service worker と host が続け、画面を閉じても止まらない)
 - 失敗は `{ ok: false, error }` (設定が無い・NVR に繋がらない・ログインできない・録画が無い 等の文言)
 - Windows 7 (サイドパネルの無い Chrome) では `{ ok: false, error: 'この PC (Windows 7) では…' }`。0.5.8 までの拡張は `{ ok: false, error: 'unknown' }`
+
+## `legacy_alc_read` (0.5.18〜)
+
+旧アルコール検知機の PC で、検知機が書いた測定の記録 (`<dir>/tdata/YYYYMMDD.dat` と `<dir>/tdata_old/YYYYMMDD.dat`) の直近 7 日分を
+読んで返す (Refs ippoan/alc-app#1114)。拡張はこのためだけに host を 1 回起動し、答えが来たら切る。保存はしない (するのは呼び手の画面)。
+Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
+
+```json
+{ "ok": true,
+  "files": [{ "folder": "tdata", "date": "20261219", "data": "<生のバイトの base64>" }],
+  "skipped": [{ "folder": "tdata_old", "date": "20261218", "reason": "32KB を超えています" }] }
+```
+
+- `dir` は検知機の親フォルダ (ドライブ名から始まる、1〜500 文字の文字列)。違えば host を起動せずに `{ ok: false, error }`
+- `data` は Shift_JIS のファイルそのもの。読む範囲と `skipped` の決まりは `docs/host-protocol.md` の「旧アルコール検知機の記録」
+- 10 秒答えが無ければ `{ ok: false, error: '…host を更新してください' }` (0.5.17 までの host は知らない要求に `log` しか返さない)
+- 0.5.17 までの拡張は `{ ok: false, error: 'unknown' }` を返す

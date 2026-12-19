@@ -6,13 +6,14 @@
 //! 2. [`parse`] — method・path・本文から [`Op`] を作る。入力の検査と、宛先 (`vpc_binding`) の形の検査 ([`dest`])、
 //!    「宛先を書けるのは developer だけ」の検査 (POST の分) はここで終わる (DB に触らない)
 //! 3. [`execute`] — カメラの台帳と端末の候補の口を DB で実行する (PATCH の「宛先を変えるか」は今の値と比べる)。
-//!    切り出し (`CreateClip` / `GetClip`) は Worker が [`pg`] の関数とカメラ・R2 を組み合わせて行う
+//!    切り出し (`CreateClip` / `GetClip`) は Worker が [`pg`] の関数とカメラ・R2 を組み合わせて行う。
+//!    旧検知機の記録 (`PutLegacyAlc` / `ListLegacyAlc`) は Worker が R2 だけで行う (DB に繋がない)
 //!
 //! 宛先 (`vpc_binding`) は VPC Service の binding 名 (宛先の IP は Cloudflare 側に在り、Worker は持たない)。DB では
 //! `cameras.rec_ip` 列に入る ([`pg`])。その binding がこの Worker に在るかは Worker が確かめる ([`Op::vpc_binding`])。
 //! 応答・ログに資格情報を出さない。一覧の応答は `vpc_binding` を返すが、パスワードは返さない。
-//! 運行管理者席の鍵 ([`Role::TenkoManager`]) に許すのは読み取りだけ — 一覧 (`GET /cameras`、応答は `id`・`name`・`device_ids` に絞る)、
-//! その日のイベント (`GET /events`) と切り出しの再生 (`GET /clips/...`)。切り出し・自動切り出しの実行・カメラの編集・
+//! 運行管理者席の鍵 ([`Role::TenkoManager`]) に許すのは読み取りと、`POST /legacy-alc` の 1 本だけの書き込み — 一覧 (`GET /cameras`、応答は `id`・`name`・`device_ids` に絞る)、
+//! その日のイベント (`GET /events`)・切り出しの再生 (`GET /clips/...`) と、旧アルコール検知機の記録 (`/legacy-alc`)。切り出し・自動切り出しの実行・カメラの編集・
 //! 端末の候補・鍵の状態は管理者だけ。
 //! カメラの `device_ids` は応答で機体の鍵の ID (`alarm:<fp>`) に畳む (hub の ID は、結び付いた鍵があればその ID。
 //! [`pg::fold_device_ids`])。結び付きの無い hub の ID はそのまま返し、管理者向けには `pending_device_ids` にも入れる
@@ -26,7 +27,7 @@ pub mod dest;
 pub mod pg;
 
 use alc_worker_db::PgClient;
-use cam_sd::{jst_compact, jst_iso, parse_listing, parse_time, safe_segment};
+use cam_sd::{jst_compact, jst_date_hour, jst_iso, parse_listing, parse_time, safe_segment, scan_dates};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -81,10 +82,10 @@ pub struct Reply {
 /// 呼び手の種類
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// 管理者のログイン (auth-worker の画面用の proxy が付ける `X-User-Role: admin`)。全部の口を使える
+    /// 管理者のログイン (auth-worker の画面用の proxy が付ける `X-User-Role: admin`)。`POST /legacy-alc` のほかの全部の口を使える
     Admin,
     /// 運行管理者席の鍵 (auth-worker の端末用の proxy が付ける `X-Device-Role: device-tenko-manager`)。
-    /// 遠隔点呼の画面が乗務員の端末からカメラを引くための一覧 (`GET /cameras`) だけを使える
+    /// 読み取りの口と、旧検知機の記録を置く `POST /legacy-alc` だけを使える ([`tenko_manager_may`])
     TenkoManager,
     /// 拠点 PC の配信の鍵 (auth-worker の端末用の proxy が付ける `X-Device-Role: device-cam-host`)。
     /// 鍵の端末 (`X-Device-Id`) が映すカメラの RTSP の接続先 (`GET /cameras/mine`) だけを使える
@@ -103,7 +104,8 @@ pub struct Caller {
     /// 開発者の Google ログイン (`X-User-Developer: 1`)。宛先 (`vpc_binding`) を書けるのはこのときだけ (管理者に限る)
     pub developer: bool,
     pub role: Role,
-    /// 鍵の端末 (`X-Device-Id`、CoreS3 の鍵の JWT の sub)。[`Role::CamHost`] のときだけ `Some`
+    /// 鍵の端末 (`X-Device-Id`、CoreS3 の鍵の JWT の sub)。[`Role::CamHost`] では必ず `Some`、
+    /// [`Role::TenkoManager`] では在れば `Some` (要るのは `POST /legacy-alc` だけで、形もそこで見る)、管理者は `None`
     pub device_id: Option<String>,
 }
 
@@ -133,6 +135,8 @@ pub fn caller(header: impl Fn(&str) -> Option<String>) -> Result<Caller, ApiErro
             return Err(ApiError::new(400, "端末の形が正しくありません"));
         }
         Some(d)
+    } else if role == Role::TenkoManager {
+        header("X-Device-Id").filter(|d| !d.is_empty())
     } else {
         None
     };
@@ -184,6 +188,13 @@ pub enum Op {
         camera_id: Option<Uuid>,
         range: Option<(i64, i64)>,
     },
+    /// 旧アルコール検知機の記録 1 本を R2 に置く。`data` は受けた base64 の文字列のまま
+    PutLegacyAlc {
+        key: String,
+        data: String,
+    },
+    /// 旧アルコール検知機の記録の、今日を含む 7 日分 ([`legacy_alc_prefix`] の下を [`parse_legacy_alc_key`] で絞る)
+    ListLegacyAlc,
 }
 
 /// `POST /cameras` の入力 (パスワードは平文のまま。暗号化は [`execute`] が鍵を受けて行う)
@@ -606,13 +617,15 @@ fn clip_key(rest: &str, caller: &Caller) -> Result<String, ApiError> {
     Ok(format!("clips/{rest}"))
 }
 
-/// 運行管理者席の鍵に許す口: カメラの一覧・その日のイベント・点呼の本人確認・切り出しの再生 (どれも GET の読み取り)
+/// 運行管理者席の鍵に許す口: カメラの一覧・その日のイベント・点呼の本人確認・切り出しの再生 (どれも GET の読み取り) と、
+/// 旧検知機の記録 (`/legacy-alc`。読むほかに、席の鍵で書ける唯一の口)
 fn tenko_manager_may(method: &str, path: &str) -> bool {
-    method == "GET" && (path == "/cameras" || path == "/events" || path == "/tenko-identity" || path.starts_with("/clips/"))
+    path == "/legacy-alc" && matches!(method, "GET" | "POST")
+        || method == "GET" && (path == "/cameras" || path == "/events" || path == "/tenko-identity" || path.starts_with("/clips/"))
 }
 
 /// method・path (`PUBLIC_PATH_PREFIX` を剥がした後)・query (`?` の後)・本文から仕事を決める。DB には触らない。
-/// 運行管理者席の鍵は読み取りの 3 口 ([`tenko_manager_may`]) 以外を 403 にする (無い口も 404 でなく 403)
+/// 運行管理者席の鍵は [`tenko_manager_may`] の口以外を 403 にする (無い口も 404 でなく 403)
 pub fn parse(
     method: &str,
     path: &str,
@@ -622,7 +635,7 @@ pub fn parse(
     max_clip_ms: i64,
 ) -> Result<Op, ApiError> {
     if caller.role == Role::TenkoManager && !tenko_manager_may(method, path) {
-        return Err(ApiError::new(403, "運行管理者席は録画の一覧と再生だけを使えます"));
+        return Err(ApiError::new(403, "運行管理者席は録画の一覧と再生、旧検知機の記録だけを使えます"));
     }
     if caller.role == Role::CamHost {
         if (method, path) != ("GET", "/cameras/mine") {
@@ -648,11 +661,86 @@ pub fn parse(
         ("POST", "/auto-run") => auto_run_input(body),
         ("GET", "/events") => events_input(query),
         ("GET", "/tenko-identity") => tenko_identity_input(query),
+        ("GET", "/legacy-alc") => Ok(Op::ListLegacyAlc),
+        ("POST", "/legacy-alc") => legacy_alc_input(body, caller),
         ("GET", p) if p.starts_with("/clips/") => Ok(Op::GetClip {
             key: clip_key(&p["/clips/".len()..], caller)?,
         }),
         _ => Err(ApiError::new(404, "Not Found")),
     }
+}
+
+/// 旧検知機の記録 1 本の上限 (base64 を解いた大きさ。host の `legacy_alc.rs` と同じ)
+const LEGACY_ALC_MAX_BYTES: usize = 32 * 1024;
+/// 旧検知機の記録を返す日数 (JST の今日を含む)
+const LEGACY_ALC_DAYS: u32 = 7;
+
+#[derive(Deserialize)]
+struct LegacyAlcBody {
+    folder: String,
+    date: String,
+    data: String,
+}
+
+/// `POST /legacy-alc`。書けるのは運行管理者席の鍵だけで、置く先は鍵のテナントと端末 (`X-Device-Id`) で決まる
+fn legacy_alc_input(body: &str, caller: &Caller) -> Result<Op, ApiError> {
+    if caller.role != Role::TenkoManager {
+        return Err(ApiError::new(403, "旧検知機の記録を置けるのは運行管理者席だけです"));
+    }
+    let device_id = caller.device_id.as_deref().ok_or_else(|| ApiError::new(401, "端末がありません"))?;
+    // R2 のキーの 1 段に入れるので、段をまたぐ文字を受けない
+    if device_id.len() > MAX_DEVICE_ID_LEN || device_id.contains("..") || !device_id.bytes().all(|b| b.is_ascii_graphic() && b != b'/' && b != b'\\') {
+        return Err(bad("端末の形が正しくありません"));
+    }
+    let b: LegacyAlcBody =
+        serde_json::from_str(body).map_err(|_| bad("本文は {\"folder\": \"...\", \"date\": \"...\", \"data\": \"...\"} の JSON にしてください"))?;
+    if !legacy_alc_folder(&b.folder) {
+        return Err(bad("folder は tdata か tdata_old にしてください"));
+    }
+    if !real_date(&b.date) {
+        return Err(bad("date は 20261219 の形の実在する日付にしてください"));
+    }
+    match base64_len(&b.data) {
+        None => return Err(bad("data は標準の base64 にしてください")),
+        Some(n) if n > LEGACY_ALC_MAX_BYTES => return Err(bad("data は 32KB までにしてください")),
+        Some(_) => {}
+    }
+    Ok(Op::PutLegacyAlc {
+        key: format!("{}{device_id}/{}/{}", legacy_alc_prefix(caller.tenant), b.folder, b.date),
+        data: b.data,
+    })
+}
+
+fn legacy_alc_folder(s: &str) -> bool {
+    matches!(s, "tdata" | "tdata_old")
+}
+
+/// `YYYYMMDD` で、暦に在る日か (0231 などは日付に直すと別の日になる)
+fn real_date(s: &str) -> bool {
+    s.len() == 8
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && jst_day(&format!("{}-{}-{}", &s[..4], &s[4..6], &s[6..])).is_some_and(|(from_ms, _)| jst_date_hour(from_ms).0 == s)
+}
+
+/// 標準の base64 (`=` の埋めあり) なら、解いた大きさ。違えば `None`
+fn base64_len(s: &str) -> Option<usize> {
+    let body = s.strip_suffix("==").or_else(|| s.strip_suffix('=')).unwrap_or(s);
+    let ok = s.len().is_multiple_of(4) && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+    ok.then(|| s.len() / 4 * 3 - (s.len() - body.len()))
+}
+
+/// テナントの旧検知機の記録の R2 のキーの頭 (この後に `<device_id>/<folder>/<YYYYMMDD>`)。古い分は R2 の lifecycle rule が消す
+pub fn legacy_alc_prefix(tenant: Uuid) -> String {
+    format!("legacy-alc/{tenant}/")
+}
+
+/// 一覧に出すキーか。今日 (JST) を含む 7 日分の形の合うキーなら (device_id, folder, date)
+pub fn parse_legacy_alc_key(tenant: Uuid, key: &str, now_ms: i64) -> Option<(String, String, String)> {
+    let rest = key.strip_prefix(&legacy_alc_prefix(tenant))?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [device_id, folder, date] = parts[..] else { return None };
+    let ok = !device_id.is_empty() && legacy_alc_folder(folder) && scan_dates(now_ms as f64, LEGACY_ALC_DAYS).iter().any(|d| d == date);
+    ok.then(|| (device_id.to_owned(), folder.to_owned(), date.to_owned()))
 }
 
 /// 切り出しの R2 のキー
@@ -816,7 +904,7 @@ fn encrypt(password: Option<String>, key: Option<&str>) -> Result<Option<String>
 }
 
 /// カメラの台帳と端末の候補の口を実行する。`key` は [`Op::needs_key`] のときだけ要る。
-/// 切り出しの口 (`CreateClip` / `GetClip`) は Worker が行うので、ここに来たら 404
+/// 切り出しの口 (`CreateClip` / `GetClip`) と旧検知機の記録の口は Worker が行うので、ここに来たら 404
 pub async fn execute(
     op: Op,
     caller: &Caller,
@@ -992,7 +1080,7 @@ pub async fn execute(
                 body: tenko_identity_json(&rows),
             })
         }
-        Op::CreateClip { .. } | Op::GetClip { .. } | Op::AutoRun { .. } => Err(ApiError::new(404, "Not Found")),
+        Op::CreateClip { .. } | Op::GetClip { .. } | Op::AutoRun { .. } | Op::PutLegacyAlc { .. } | Op::ListLegacyAlc => Err(ApiError::new(404, "Not Found")),
     }
 }
 
@@ -1245,7 +1333,7 @@ mod tests {
     }
 
     #[test]
-    fn tenko_manager_can_only_read() {
+    fn tenko_manager_can_only_read_except_legacy_alc() {
         let m = tenko_manager();
         assert!(matches!(
             parse("GET", "/cameras", "", "", &m, 60_000),
@@ -1280,6 +1368,8 @@ mod tests {
             ("POST", "/clips", "", clip_body.as_str()),
             ("POST", "/auto-run", "", ""),
             ("POST", "/events", events.as_str(), ""),
+            ("DELETE", "/legacy-alc", "", ""),
+            ("GET", "/legacy-alc/", "", ""),
             ("DELETE", clip.as_str(), "", ""),
             ("GET", "/cameras/", "", ""),
             ("GET", patch.as_str(), "", ""),
@@ -1363,12 +1453,113 @@ mod tests {
             ("POST", "/cameras/mine", ""),
             ("GET", "/cameras/mine/", ""),
             ("GET", "/nothing", ""),
+            ("GET", "/legacy-alc", ""),
+            ("POST", "/legacy-alc", r#"{"folder":"tdata","date":"20261219","data":"AAE="}"#),
         ] {
             assert_eq!(status(parse(method, path, "", body, &h, 60_000)), 403, "{method} {path}");
         }
         // 管理者・運行管理者席には無い口
         assert_eq!(status(parse("GET", "/cameras/mine", "", "", &admin(true), 0)), 404);
         assert_eq!(status(parse("GET", "/cameras/mine", "", "", &tenko_manager(), 0)), 403);
+    }
+
+    /// 鍵の端末付きの運行管理者席
+    fn seat(device_id: &str) -> Caller {
+        Caller { device_id: Some(device_id.to_owned()), ..tenko_manager() }
+    }
+
+    fn legacy(folder: &str, date: &str, data: &str) -> String {
+        json!({ "folder": folder, "date": date, "data": data }).to_string()
+    }
+
+    #[test]
+    fn caller_reads_device_id_of_tenko_manager() {
+        let of = |id: &str| caller(headers(&[("X-Device-Role", "device-tenko-manager"), ("X-Device-Id", id), ("X-Tenant-ID", TENANT)])).unwrap();
+        assert_eq!(of(DEVICE), seat(DEVICE));
+        // 空は無しと同じ。長すぎても既存の読み取りの口は止めない (POST /legacy-alc が断る)
+        assert_eq!(of(""), tenko_manager());
+        assert!(matches!(parse("GET", "/cameras", "", "", &of(&"a".repeat(201)), 0), Ok(Op::ListCameras)));
+        // 管理者の X-Device-Id は読まない
+        let c = caller(headers(&[("X-User-Role", "admin"), ("X-Device-Id", DEVICE), ("X-Tenant-ID", TENANT)])).unwrap();
+        assert_eq!(c.device_id, None);
+    }
+
+    #[test]
+    fn legacy_alc_per_role() {
+        let body = legacy("tdata", "20261219", "AAE=");
+        let Ok(Op::PutLegacyAlc { key, data }) = parse("POST", "/legacy-alc", "", &body, &seat(DEVICE), 0) else {
+            panic!("運行管理者席は置ける");
+        };
+        assert_eq!(key, format!("legacy-alc/{TENANT}/{DEVICE}/tdata/20261219"));
+        assert_eq!(data, "AAE=");
+        // 端末の無い席 → 401、管理者・拠点 PC → 403
+        assert_eq!(status(parse("POST", "/legacy-alc", "", &body, &tenko_manager(), 0)), 401);
+        assert_eq!(status(parse("POST", "/legacy-alc", "", &body, &admin(true), 0)), 403);
+        assert_eq!(status(parse("POST", "/legacy-alc", "", &body, &cam_host(), 0)), 403);
+        // 読むのは席 (端末が無くてもよい) と管理者。拠点 PC は 403
+        for c in [tenko_manager(), seat(DEVICE), admin(false)] {
+            assert!(matches!(parse("GET", "/legacy-alc", "", "", &c, 0), Ok(Op::ListLegacyAlc)));
+        }
+        assert_eq!(status(parse("GET", "/legacy-alc", "", "", &cam_host(), 0)), 403);
+    }
+
+    #[test]
+    fn legacy_alc_body_is_checked() {
+        let post = |body: &str| status(parse("POST", "/legacy-alc", "", body, &seat(DEVICE), 0));
+        for folder in ["tdata", "tdata_old"] {
+            assert_eq!(post(&legacy(folder, "20280229", "AAEC")), 200);
+        }
+        for folder in ["", "TDATA", "tdata/", "../tdata", "other"] {
+            assert_eq!(post(&legacy(folder, "20261219", "AAE=")), 400, "{folder}");
+        }
+        for date in ["", "2026121", "202612190", "2026-12-19", "20260229", "20260431", "20261301", "20260100", "2026121a", "+2026121", "２０２６"] {
+            assert_eq!(post(&legacy("tdata", date, "AAE=")), 400, "{date}");
+        }
+        // 空のファイルは通す
+        for data in ["", "AA==", "AAE=", "AAEC", "+/+/"] {
+            assert_eq!(post(&legacy("tdata", "20261219", data)), 200, "{data}");
+        }
+        for data in ["A", "AAE", "A===", "====", "=AAA", "AA=A", "-_-_", "AA E", "AAE=\n", "あ"] {
+            assert_eq!(post(&legacy("tdata", "20261219", data)), 400, "{data}");
+        }
+        for body in ["", "[]", "{}", r#"{"folder":"tdata","date":"20261219"}"#, r#"{"folder":"tdata","date":"20261219","data":null}"#] {
+            assert_eq!(post(body), 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn legacy_alc_data_is_limited_to_32kb() {
+        let post = |data: String| status(parse("POST", "/legacy-alc", "", &legacy("tdata", "20261219", &data), &seat(DEVICE), 0));
+        // 32768 バイト = 43692 文字 (埋め 1 つ)。埋めが無ければ 32769 バイト
+        assert_eq!(post(format!("{}=", "A".repeat(43_691))), 200);
+        assert_eq!(post("A".repeat(43_692)), 400);
+        assert_eq!(post("A".repeat(43_696)), 400);
+    }
+
+    #[test]
+    fn legacy_alc_device_id_stays_in_its_segment() {
+        let body = legacy("tdata", "20261219", "AAE=");
+        let post = |id: &str| status(parse("POST", "/legacy-alc", "", &body, &seat(id), 0));
+        assert_eq!(post("0f0f0f0f-0000-4000-8000-000000000001"), 200);
+        assert_eq!(post(&"a".repeat(200)), 200);
+        for id in ["a/b", "..", "a..b", "../x", "a\\b", "a b", "a\n", "端末", &"a".repeat(201)] {
+            assert_eq!(post(id), 400, "{id}");
+        }
+    }
+
+    #[test]
+    fn legacy_alc_keys_are_listed_for_seven_days() {
+        let tenant = Uuid::parse_str(TENANT).unwrap();
+        // 2026-03-03 00:30 JST (UTC ではまだ 3/2)
+        let now = parse_time("2026-03-03T00:30:00").unwrap();
+        let get = |rest: &str| parse_legacy_alc_key(tenant, &format!("legacy-alc/{TENANT}/{rest}"), now);
+        assert_eq!(get("alarm:0f/tdata_old/20260303"), Some(("alarm:0f".into(), "tdata_old".into(), "20260303".into())));
+        assert!(get("alarm:0f/tdata/20260225").is_some());
+        for rest in ["alarm:0f/tdata/20260224", "alarm:0f/tdata/20260304", "alarm:0f/other/20260303", "alarm:0f/tdata", "/tdata/20260303", "a/b/tdata/20260303"] {
+            assert_eq!(get(rest), None, "{rest}");
+        }
+        // 別のテナントのキー
+        assert_eq!(parse_legacy_alc_key(tenant, "legacy-alc/00000000-0000-4000-8000-0000000000bb/a/tdata/20260303", now), None);
     }
 
     #[test]

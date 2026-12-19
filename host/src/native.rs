@@ -84,6 +84,9 @@ pub enum In {
     },
     /// 取り出しを止める (書きかけは消す。`idis_error` で「取り消しました」)
     IdisCancel { id: String },
+    /// 旧アルコール検知機の `<dir>/tdata`・`<dir>/tdata_old` の直近 7 日分を読む (0.5.18〜)。答えは `legacy_alc_files` か
+    /// `legacy_alc_error`。config は要らない (拡張がこのためだけに起動する)
+    LegacyAlcRead { id: String, dir: String },
 }
 
 /// 拡張が渡す NVR の接続先 (0.5.10〜)。担当カメラの NVR のチャンネルの RTSP と同じ host・ユーザー名・パスワード
@@ -112,6 +115,24 @@ pub struct IdisDay {
     pub date: String,
     /// 録画のあるカメラ (0 始まり)
     pub cams: Vec<u32>,
+}
+
+/// 旧検知機のファイル 1 本 (`legacy_alc_files`)。`data` は生のバイトの標準 base64
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LegacyAlcFile {
+    /// `tdata` / `tdata_old`
+    pub folder: &'static str,
+    /// `YYYYMMDD`
+    pub date: String,
+    pub data: String,
+}
+
+/// 在ったが読まなかったファイル (`legacy_alc_files`)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LegacyAlcSkipped {
+    pub folder: &'static str,
+    pub date: String,
+    pub reason: String,
 }
 
 /// host → 拡張
@@ -164,6 +185,9 @@ pub enum Out {
         bytes: u64,
     },
     IdisError { id: String, message: String },
+    /// `legacy_alc_read` の答え
+    LegacyAlcFiles { id: String, files: Vec<LegacyAlcFile>, skipped: Vec<LegacyAlcSkipped> },
+    LegacyAlcError { id: String, message: String },
 }
 
 /// 1 通読む。stdin が閉じたら `Ok(None)` (= 拡張が閉じた。host は TEARDOWN して終わる)
@@ -212,6 +236,7 @@ mod tests {
         data.extend(frame(r#"{"type":"idis_fetch","id":"f1","cam":0,"from":"2026-12-10 12:00:00","to":"2026-12-10T12:05"}"#));
         data.extend(frame(r#"{"type":"idis_cancel","id":"f1"}"#));
         data.extend(frame(r#"{"type":"idis_list","id":"l1","nvr":{"host":"nvr.local","user":"admin","password":"p"},"names":["構内１"]}"#));
+        data.extend(frame(r#"{"type":"legacy_alc_read","id":"q1","dir":"C:\\検知機"}"#));
         data.extend(frame(r#"{"type":"nope"}"#));
         let mut r = data.as_slice();
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into(), name: String::new() })));
@@ -238,6 +263,7 @@ mod tests {
         let nvr = IdisNvr { host: "nvr.local".into(), port: None, user: "admin".into(), password: "p".into() };
         assert!(!format!("{nvr:?}").contains("\"p\""), "パスワードを Debug に出さない");
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::IdisList { id: "l1".into(), nvr: Some(nvr), names: vec!["構内１".into()] })));
+        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::LegacyAlcRead { id: "q1".into(), dir: r"C:\検知機".into() })));
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert_eq!(read(&mut r).unwrap(), None);
     }
@@ -263,5 +289,18 @@ mod tests {
         let days = vec![IdisDay { date: "2026-12-10".into(), cams: vec![0, 2] }];
         write(&mut out, &Out::IdisDays { id: "l1".into(), cameras: vec!["CH1".into()], days }).unwrap();
         assert_eq!(&out[4..], br#"{"type":"idis_days","id":"l1","cameras":["CH1"],"days":[{"date":"2026-12-10","cams":[0,2]}]}"#);
+
+        let mut out = Vec::new();
+        let files = vec![LegacyAlcFile { folder: "tdata", date: "20261219".into(), data: "AAE=".into() }];
+        let skipped = vec![LegacyAlcSkipped { folder: "tdata_old", date: "20261218".into(), reason: "x".into() }];
+        write(&mut out, &Out::LegacyAlcFiles { id: "q1".into(), files, skipped }).unwrap();
+        assert_eq!(
+            &out[4..],
+            br#"{"type":"legacy_alc_files","id":"q1","files":[{"folder":"tdata","date":"20261219","data":"AAE="}],"skipped":[{"folder":"tdata_old","date":"20261218","reason":"x"}]}"#
+        );
+
+        let mut out = Vec::new();
+        write(&mut out, &Out::LegacyAlcError { id: "q1".into(), message: "x".into() }).unwrap();
+        assert_eq!(&out[4..], br#"{"type":"legacy_alc_error","id":"q1","message":"x"}"#);
     }
 }

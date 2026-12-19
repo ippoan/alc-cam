@@ -27,6 +27,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `ice_candidate` | `viewer_id`, `candidate` (RTCIceCandidateInit) | 見る側が trickle で送ってきた時 (任意。読めなければ捨てる) |
 | `pointer` | `viewer_id`, `pointer` (`{t, x, y}`) | 拠点 PC の画面共有を見ている管理者のマウス (0.5.2〜)。拡張の `cam_pointer` から。この PC の本物のカーソルを動かし、click で左クリックする (0.5.3〜。下の「画面共有のマウス」)。カメラの host が無ければ拡張がこれだけのために起動する (`config` は送らない) |
 | `idis_list` / `idis_list_day` / `idis_fetch` / `idis_cancel` | `id` ほか | IDIS の NVR の録画 (0.5.8〜)。下の「IDIS の NVR の録画」。拡張はこれだけのために host を起動する (`config` は送らない) |
+| `legacy_alc_read` | `id`, `dir` | 旧アルコール検知機の記録を読む (0.5.18〜)。下の「旧アルコール検知機の記録」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `update_check` | — | 6 時間ごととパネルの「今すぐ確認」。配信中は動いている host へ。host が動いていなければ (停止・待機・担当カメラ待ち) 拡張はこれだけのために起動し (`config` は送らない = RTSP は張らない)、`update` の答えが来たら切る |
 
 知らない `viewer_id` の `sdp_answer` / `ice_candidate` は無視して `log` を返す。上限を超える `start` は断って `peer` (`closed: true`) を返す (0.4.6 までは `log`)。
@@ -41,6 +42,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `peer` | `viewer_id`, `ok`, `message`, `closed` | その見る人との接続の状態 (STUN で確認中 (0.4.8〜) / answer 待ち / 接続 (P2P) / 失敗 / 離れた)。`closed: true` (0.4.7〜) は host がその人の PeerConnection を畳んだ (切れた・見る側が閉じた・繋がらなかった・answer が来なかった・上限で断った・`stop`)。拡張は見る人の一覧から外す (cam-room の `peer_left` が来ないまま切れた人を「見る人」に数え続けないため。同じ人が入り直せば `peer_joined` でまた足す)。古い拡張は `closed` を見ない |
 | `log` | `message` | 診断用 |
 | `idis_days` / `idis_hours` / `idis_progress` / `idis_done` / `idis_error` | `id` ほか | IDIS の NVR の録画の答え (0.5.8〜)。下の「IDIS の NVR の録画」 |
+| `legacy_alc_files` / `legacy_alc_error` | `id` ほか | 旧アルコール検知機の記録の答え (0.5.18〜)。下の「旧アルコール検知機の記録」 |
 | `restart` | `message` | (0.4.6〜) 自己更新で exe を入れ替えたので、見る人が居ない今のうちに TEARDOWN して終わる。拡張は待たずに起動し直す (古い拡張は知らない type を捨て、落ちたものとして 1 秒後に起動し直す) |
 | `update` | `state`, `current`, `latest`, `message`, `extension_deferred`, `extension_on_idle`, `extension_installed` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は見る人が居ないときに `restart` して新しい exe で起動し直す、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた。`extension_on_idle` (0.4.9〜): その拡張は host が見る人 0 人になった巡で自分から入れるので、拡張は 2 分後の確認し直しを予約しない (`false` か無い = 0.4.8 までの host。拡張は 2 分後に確認し直す)。`extension_installed` (0.4.9〜): この確認で拡張のフォルダを入れ替えた。拡張は見る人が居ても読み込み直す (host が見る人 0 人を確かめたか、見る側の強制) |
 
@@ -324,6 +326,22 @@ host は次の設定ファイルを使う: exe の隣の `idis.json`
 (= 録画の途切れ) ときは 10 秒・20 秒…640 秒ずつ進め、時単位の一覧で録画の無い時間帯を飛ばす。MP4 は再エンコードせず
 (SPS/PPS は avcC へ)、時刻は NVR のミリ秒カウンタの差 (1 秒を超える差は直前の長さ)。書きかけは `.mp4.part` に置き、
 終わったら `.mp4` に rename する (ファイル名は `CH1_20261210-120000_120500.mp4`。同名があれば `_2`…)。
+
+## 旧アルコール検知機の記録 (0.5.18〜。`host/src/legacy_alc.rs`)
+
+拡張の `legacy_alc_read` (`docs/extension-messages.md`) から。Windows 7 向けの host にも入っている。
+
+| 向き | type | 中身 |
+|---|---|---|
+| 拡張 → host | `legacy_alc_read` | `id`, `dir` (検知機の親フォルダ) |
+| host → 拡張 | `legacy_alc_files` | `id`, `files: [{folder, date, data}]`, `skipped: [{folder, date, reason}]` |
+| host → 拡張 | `legacy_alc_error` | `id`, `message` |
+
+- 読むのは `<dir>/tdata` と `<dir>/tdata_old` の直下の `YYYYMMDD.dat` のうち、この PC の今日を含む 7 日分だけ。`folder` は `tdata` / `tdata_old`、
+  `data` は生のバイトの標準 base64 (host は中身を解かない)
+- 読み取りだけで、検知機の書き込みを妨げない共有で開く。1 本 32KB を超えるもの・リンク・開けなかったものは読まずに `skipped` に理由を入れる
+- 片方のフォルダが無いのは普通 (在る方だけ返す)。両方無い・`dir` が絶対パスでないときは `legacy_alc_error`
+- 中身 (氏名が入る) とフォルダのパスは、ログにも文言にも出さない
 
 ## 録画の再生 (データチャネル `ptz` の `type: "rec"`、0.5.11〜。`host/src/rec.rs`)
 
