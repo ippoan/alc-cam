@@ -41,8 +41,12 @@ pub enum In {
         viewer_id: String,
         candidate: Value,
     },
-    /// GitHub の最新 Release を見て、新しければ exe を入れ替える (次の起動から新版)。config は要らない
-    UpdateCheck,
+    /// GitHub の最新 Release を見て、新しければ exe を入れ替える (次の起動から新版)。config は要らない。
+    /// `chrome` は拡張が動いている Chrome の版 (0.5.21〜。拡張の manifest をそれに合わせる)
+    UpdateCheck {
+        #[serde(default)]
+        chrome: Option<u32>,
+    },
     /// リモートポインタの 1 通 (0.5.2〜)。拠点 PC の画面共有の見る側 (管理者) から、画面共有のデータチャネル →
     /// alc の画面 → 拡張 (`cam_pointer`) と中継されて来る。中身はデータチャネル `pointer` と同じ形 (`{"t":"move","x","y"}` 等)。
     /// `viewer_id` は送り手ごとの id (色を分ける)。config は要らない (カメラの無い PC でも拡張がこのためだけに起動する)
@@ -240,6 +244,7 @@ mod tests {
         data.extend(frame(r#"{"type":"start","viewer_id":"v1"}"#));
         data.extend(frame(r#"{"type":"sdp_answer","viewer_id":"v2","sdp":"v=0"}"#));
         data.extend(frame(r#"{"type":"update_check"}"#));
+        data.extend(frame(r#"{"type":"update_check","chrome":109}"#));
         data.extend(frame(r#"{"type":"pointer","viewer_id":"admin-1","pointer":{"t":"move","x":0.5,"y":0.25}}"#));
         data.extend(frame(r#"{"type":"pointer","pointer":{"t":"hide"}}"#));
         data.extend(frame(r#"{"type":"idis_fetch","id":"f1","cam":0,"from":"2026-12-10 12:00:00","to":"2026-12-10T12:05"}"#));
@@ -254,7 +259,8 @@ mod tests {
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Start { viewer_id: String::new() })));
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Start { viewer_id: "v1".into() })));
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::SdpAnswer { viewer_id: "v2".into(), sdp: "v=0".into() })));
-        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::UpdateCheck)));
+        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::UpdateCheck { chrome: None })));
+        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::UpdateCheck { chrome: Some(109) })));
         let pointer = serde_json::json!({"t":"move","x":0.5,"y":0.25});
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Pointer { viewer_id: "admin-1".into(), pointer })));
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Pointer { viewer_id: String::new(), pointer: serde_json::json!({"t":"hide"}) })));

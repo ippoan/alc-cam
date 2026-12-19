@@ -1,4 +1,4 @@
-// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'}) と、worker の起き直しをまたぐ状態の単体テスト。chrome を偽物にして background.js をそのまま読み込む:
+// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
 //
 //   node --test test/legacy-alc.test.mjs      (npm install は要らない)
 //
@@ -16,16 +16,23 @@ const area = (stored = {}) => ({ get: async () => structuredClone(stored), set: 
 const session = { status: { hostVersion: '0.5.19', update: ['最新', 'ok'], updateState: 'latest', updateAt: 5, signal: ['接続済み', 'ok'] } };
 
 let ports = [];
+let reloads = 0;
+const alarms = [];
+Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Mozilla/5.0 (Windows NT 6.1) Chrome/109.0.0.0 Safari/537.36' }, configurable: true });
+// ディスクの manifest.json (版は動いている物と同じ)
+globalThis.fetch = async () => ({ json: async () => ({ version: '0.0.0' }) });
 const onMessageExternal = event();
 globalThis.chrome = {
   action: { setPopup: async () => {}, setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
-  alarms: { get: async () => ({}), create: () => {}, clear: async () => {}, onAlarm: event() },
+  alarms: { get: async () => ({}), create: (name, opt) => alarms.push([name, opt]), clear: async () => {}, onAlarm: event() },
   storage: { local: area(), session: area(session), onChanged: event() },
   tabs: { onRemoved: event() },
   runtime: {
     id: 'test',
     lastError: undefined,
     getManifest: () => ({ version: '0.0.0' }),
+    getURL: (p) => p,
+    reload: () => reloads++,
     onMessage: event(),
     onMessageExternal,
     onStartup: event(),
@@ -56,6 +63,43 @@ test('worker が起き直しても host の版と更新の結果は残る', asyn
   assert.deepEqual({ hostVersion, update, updateState, updateAt }, { hostVersion: '0.5.19', update: ['最新', 'ok'], updateState: 'latest', updateAt: 5 });
   // ほかは今の worker の状態
   assert.notDeepEqual(signal, ['接続済み', 'ok']);
+});
+
+test('更新の確認に Chrome の版を付け、host が書き換えたときだけ 1 回読み込み直す', async () => {
+  const check = async (update) => {
+    ports = [];
+    chrome.runtime.onMessage.emit({ type: 'update_check' }, {}, () => {});
+    assert.deepEqual(ports[0].sent, [{ type: 'update_check', chrome: 109 }]);
+    ports[0].onMessage.emit({ type: 'update', current: '0.5.21', message: '', ...update });
+    await tick();
+    await tick();
+  };
+  // 版は同じまま manifest を書き換えた
+  await check({ state: 'installed', extension_installed: true });
+  assert.equal(reloads, 1);
+  // 次の確認では host が書き換えない → 読み込み直さない。30 秒ごとの alarm でも同じ
+  await check({ state: 'latest', extension_installed: false });
+  chrome.alarms.onAlarm.emit({ name: 'alc-cam-watchdog' });
+  await tick();
+  await tick();
+  assert.equal(reloads, 1);
+});
+
+test('入れた直後と Chrome が上がったときは、1 分後に確認する', () => {
+  const retry = () => alarms.filter(([name]) => name === 'alc-cam-host-update-retry').length;
+  const before = retry();
+  chrome.runtime.onInstalled.emit({ reason: 'update' });
+  assert.equal(retry(), before + 1);
+  // サイドパネルのある Chrome では、Chrome が上がったときだけ
+  chrome.sidePanel = {};
+  try {
+    chrome.runtime.onInstalled.emit({ reason: 'update' });
+    assert.equal(retry(), before + 1);
+    chrome.runtime.onInstalled.emit({ reason: 'chrome_update' });
+    assert.equal(retry(), before + 2);
+  } finally {
+    delete chrome.sidePanel;
+  }
 });
 
 test('host の答えを返して切る', async () => {
