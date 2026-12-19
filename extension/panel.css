@@ -36,3 +36,19 @@ button.small { padding: 0 8px; font-size: 12px; }
 #idis-hours th { color: var(--muted); font-weight: normal; }
 #idis-hours td.rec { background: var(--accent); color: var(--bg); cursor: pointer; }
 #idis-fetch-st { overflow-wrap: anywhere; white-space: pre-line; }
+
+/* サイドパネルの無い Chrome (Windows 7 の Chrome 109) では、この画面が吹き出しで出る (panel.js が html に popup を付ける)。
+   使うのは版と更新だけ: カメラ配信 (Chrome 116〜) と IDIS の録画は使えないので、#popup のほかは隠す。
+   吹き出しの幅は中身で決まるので固定する。高さは Chrome の上限 600px を超えたら中で縦スクロール */
+html:not(.popup) #popup { display: none; }
+html.popup body { box-sizing: border-box; width: 420px; max-height: 600px; overflow-y: auto; padding: 20px; font-size: 15px; line-height: 1.7; }
+html.popup body > :not(header, #popup), html.popup #toggle { display: none; }
+html.popup h1 { font-size: 18px; }
+html.popup #popup dl { display: flex; gap: 12px; margin: 12px 0 16px; }
+html.popup #popup dl > div { flex: 1; padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px; }
+html.popup #popup dt { color: var(--muted); font-size: 14px; }
+html.popup #popup dd { margin: 0; font-size: 22px; font-weight: 600; line-height: 1.4; }
+html.popup #popup dd.unknown { color: var(--muted); font-size: 15px; font-weight: normal; line-height: 2; }
+html.popup #pop-check { width: 100%; padding: 10px; border-radius: 8px; font-size: 16px; font-weight: 600; }
+html.popup #pop-check:disabled { opacity: .6; cursor: default; }
+html.popup #pop-update { margin: 14px 0 0; overflow-wrap: anywhere; }

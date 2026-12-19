@@ -1,4 +1,4 @@
-// 拡張の {type:'legacy_alc_read'} (旧アルコール検知機の記録) の単体テスト。chrome を偽物にして background.js をそのまま読み込む:
+// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}) と、worker の起き直しをまたぐ状態の単体テスト。chrome を偽物にして background.js をそのまま読み込む:
 //
 //   node --test test/legacy-alc.test.mjs      (npm install は要らない)
 //
@@ -11,14 +11,16 @@ const event = () => {
   const fns = [];
   return { addListener: (f) => fns.push(f), emit: (...a) => fns.forEach((f) => f(...a)) };
 };
-const area = () => ({ get: async () => ({}), set: async () => {}, remove: async () => {} });
+const area = (stored = {}) => ({ get: async () => structuredClone(stored), set: async (v) => void Object.assign(stored, structuredClone(v)), remove: async () => {} });
+// 前の worker が書いた状態
+const session = { status: { hostVersion: '0.5.19', update: ['最新', 'ok'], updateState: 'latest', updateAt: 5, signal: ['接続済み', 'ok'] } };
 
 let ports = [];
 const onMessageExternal = event();
 globalThis.chrome = {
   action: { setPopup: async () => {}, setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
   alarms: { get: async () => ({}), create: () => {}, clear: async () => {}, onAlarm: event() },
-  storage: { local: area(), session: area(), onChanged: event() },
+  storage: { local: area(), session: area(session), onChanged: event() },
   runtime: {
     id: 'test',
     lastError: undefined,
@@ -45,6 +47,14 @@ const tick = () => new Promise((r) => setImmediate(r));
 beforeEach(() => {
   ports = [];
   chrome.runtime.lastError = undefined;
+});
+
+test('worker が起き直しても host の版と更新の結果は残る', async () => {
+  await tick();
+  const { hostVersion, update, updateState, updateAt, signal } = session.status;
+  assert.deepEqual({ hostVersion, update, updateState, updateAt }, { hostVersion: '0.5.19', update: ['最新', 'ok'], updateState: 'latest', updateAt: 5 });
+  // ほかは今の worker の状態
+  assert.notDeepEqual(signal, ['接続済み', 'ok']);
 });
 
 test('host の答えを返して切る', async () => {

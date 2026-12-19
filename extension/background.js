@@ -448,7 +448,16 @@ function checkHostUpdate() {
 const relays = new Map();
 /** カメラ id → その中継を作った設定 (JSON)。同じなら繋ぎ直さない */
 const relayKeys = new Map();
-let chain = Promise.resolve();
+// worker は止まって起き直すたびに状態が空に戻る (Chrome 109 では 30 秒ごと)。前の worker が書いた host の版と更新の結果だけは引き継ぐ
+let chain = chrome.storage.session
+  .get(STATUS_KEY)
+  .then(({ [STATUS_KEY]: prev }) => {
+    if (!status.hostVersion && prev?.hostVersion) status.hostVersion = prev.hostVersion;
+    if (!status.updateState && prev?.updateState && prev.updateState !== 'checking') {
+      Object.assign(status, { update: prev.update, updateState: prev.updateState, updateAt: prev.updateAt });
+    }
+  })
+  .catch((e) => console.warn('storage.session', e));
 
 /** 全部のカメラの見る人の数 */
 const viewerCount = () => [...relays.values()].reduce((n, r) => n + r.viewers.size, 0);

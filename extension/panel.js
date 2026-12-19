@@ -6,6 +6,10 @@
 import { IDIS_KEY } from './lib/idis.js';
 import { DEFAULTS, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
 
+// サイドパネルの無い Chrome (Windows 7 の Chrome 109) では吹き出しで出る (background.js の setPopup)。見た目は panel.css の html.popup
+const POPUP = !chrome.sidePanel;
+document.documentElement.classList.toggle('popup', POPUP);
+
 const $ = (id) => document.getElementById(id);
 const toggle = $('toggle');
 
@@ -76,8 +80,22 @@ function renderCameras(st) {
   }
 }
 
+/** 吹き出し: 拡張と host の版、最後の更新の確認の結果 */
+function renderPopup(st) {
+  $('pop-ext').textContent = `v${chrome.runtime.getManifest().version}`;
+  $('pop-host').textContent = st?.hostVersion ? `v${st.hostVersion}` : 'まだ分かりません';
+  $('pop-host').classList.toggle('unknown', !st?.hostVersion);
+  const checking = st?.updateState === 'checking';
+  $('pop-check').disabled = checking;
+  $('pop-check').textContent = checking ? '確認中…' : '今すぐ確認';
+  const [text, cls] = st?.updateState ? st.update : ['「今すぐ確認」を押すと、host の版を調べて、新しい版があれば入れます', 'note'];
+  // 版は上に大きく出ているので、文言の頭の版は落とす
+  setStatus('pop-update', [text.replace(/^拡張 v[\d.]+・host v[\d.]+:? ?/, '').replace(/^\((.+?)\)/, '$1'), cls]);
+}
+
 let lastStatus = null;
 function renderStatus(st) {
+  if (POPUP) renderPopup(st);
   if (!st) return;
   lastStatus = st;
   setStatus('st-token', tokenLabel(st.tokenExp));
@@ -96,7 +114,7 @@ toggle.addEventListener('click', async () => {
   await setEnabled(!enabled);
 });
 
-$('update-check').addEventListener('click', () => chrome.runtime.sendMessage({ type: 'update_check' }));
+for (const id of ['update-check', 'pop-check']) $(id).addEventListener('click', () => chrome.runtime.sendMessage({ type: 'update_check' }));
 
 // 期限切れの表示を進める
 setInterval(() => lastStatus && setStatus('st-token', tokenLabel(lastStatus.tokenExp)), 30_000);
@@ -223,6 +241,6 @@ function renderIdisJob(job) {
 }
 
 // Windows 7 (Chrome 109。サイドパネルが無くポップアップで出る) には IDIS の録画を出さない (32 ビットの host にも入っていない)
-$('idis').hidden = !chrome.sidePanel;
+$('idis').hidden = POPUP;
 fillIdisCams();
 renderIdisJob((await chrome.storage.session.get(IDIS_KEY))[IDIS_KEY]);
