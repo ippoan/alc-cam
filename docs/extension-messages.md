@@ -101,7 +101,7 @@ NVR の接続先とパスワードは、拡張が担当カメラのうち NVR �
 
 ## `legacy_alc_read` (0.5.18〜)
 
-旧アルコール検知機の PC で、検知機が書いた測定の記録 (`<dir>/tdata/YYYYMMDD.dat` と `<dir>/tdata_old/YYYYMMDD.dat`) の直近 7 日分を
+旧アルコール検知機の PC で、検知機が書いた測定の記録 (`<dir>/tdata/YYYYMMDD.dat`・`<dir>/tdata_old/YYYYMMDD.dat` と、0.5.19 から `<dir>/YYYYMMDD.dat`・`.datr`) の直近 7 日分を
 読んで返す (Refs ippoan/alc-app#1114)。拡張はこのためだけに host を 1 回起動し、答えが来たら切る。ファイルはどこにも保存せず、呼び手の画面が表にして、見ている別の PC へ返す。
 Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
 
@@ -111,7 +111,10 @@ Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
   "skipped": [{ "folder": "tdata_old", "date": "20261218", "reason": "32KB を超えています" }] }
 ```
 
-- `dir` は検知機の親フォルダ (ドライブ名から始まる、1〜500 文字の文字列)。違えば host を起動せずに `{ ok: false, error }`
+- `dir` は検知機の親フォルダか、日付のファイルが直接並ぶフォルダ (1〜500 文字の文字列。違えば host を起動せずに `{ ok: false, error }`)。
+  ドライブ名か `\\` (共有フォルダ) から始まる形で指定する。フォルダが 2 つあれば、1 つずつ 2 回送る
+- `folder` は `tdata` / `tdata_old` / `.` (`dir` の直下、0.5.19〜)。列の並びはフォルダごとに違いうるので、呼び手が見分ける。
+  `.` では同じ日の `.dat` と `.datr` が両方在れば、`folder`・`date` の同じ 2 件になる (重なりは呼び手が畳む)
 - `data` は Shift_JIS のファイルそのもの。読む範囲と `skipped` の決まりは `docs/host-protocol.md` の「旧アルコール検知機の記録」
 - 10 秒答えが無ければ `{ ok: false, error: '…host を更新してください' }` (0.5.17 までの host は知らない要求に `log` しか返さない)
 - 0.5.17 までの拡張は `{ ok: false, error: 'unknown' }` を返す

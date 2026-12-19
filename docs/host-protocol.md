@@ -337,10 +337,16 @@ host は次の設定ファイルを使う: exe の隣の `idis.json`
 | host → 拡張 | `legacy_alc_files` | `id`, `files: [{folder, date, data}]`, `skipped: [{folder, date, reason}]` |
 | host → 拡張 | `legacy_alc_error` | `id`, `message` |
 
-- 読むのは `<dir>/tdata` と `<dir>/tdata_old` の直下の `YYYYMMDD.dat` のうち、この PC の今日を含む 7 日分だけ。`folder` は `tdata` / `tdata_old`、
+- 読むのは `<dir>/tdata`・`<dir>/tdata_old`・`<dir>` (0.5.19〜) の直下の `YYYYMMDD.dat` のうち、この PC の今日を含む 7 日分だけ。
+  `folder` は `tdata` / `tdata_old` / `.` (`<dir>` の直下)、
   `data` は生のバイトの標準 base64 (host は中身を解かない)
 - 読み取りだけで、検知機の書き込みを妨げない共有で開く。1 本 32KB を超えるもの・リンク・開けなかったものは読まずに `skipped` に理由を入れる
-- 片方のフォルダが無いのは普通 (在る方だけ返す)。両方無い・`dir` が絶対パスでないときは `legacy_alc_error`
+- `<dir>` の直下だけは `YYYYMMDD.datr` も読む (検知機の側で、今日の `.dat` が日が変わると `.datr` に名前が変わる)。同じ日に両方在れば両方返す。
+  控えの `.bak`・`.bakr` は読まない
+- 並びは新しい日から。同じ日の中は `tdata`・`tdata_old`・`.` の順
+- 無いフォルダは飛ばす。`tdata` も `tdata_old` も無く、直下にも 7 日分のファイルが 1 本も無いとき、`dir` が無い・開けない・絶対パスでないときは
+  `legacy_alc_error`。`dir` は共有フォルダ (`\\サーバー\共有\…`) でもよい
+- 合計は 672KB (32KB × 21 本) まで。base64 で約 920KB になり、Chrome の 1 通の上限 (1MB) に収まる。超えたら新しい日を優先し、残りは `skipped`
 - 中身 (氏名が入る) とフォルダのパスは、ログにも文言にも出さない
 
 ## 録画の再生 (データチャネル `ptz` の `type: "rec"`、0.5.11〜。`host/src/rec.rs`)

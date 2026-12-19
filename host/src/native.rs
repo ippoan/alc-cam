@@ -84,7 +84,7 @@ pub enum In {
     },
     /// 取り出しを止める (書きかけは消す。`idis_error` で「取り消しました」)
     IdisCancel { id: String },
-    /// 旧アルコール検知機の `<dir>/tdata`・`<dir>/tdata_old` の直近 7 日分を読む (0.5.18〜)。答えは `legacy_alc_files` か
+    /// 旧アルコール検知機の `<dir>/tdata`・`<dir>/tdata_old`・`<dir>` 直下 (0.5.19〜) の直近 7 日分を読む (0.5.18〜)。答えは `legacy_alc_files` か
     /// `legacy_alc_error`。config は要らない (拡張がこのためだけに起動する)
     LegacyAlcRead { id: String, dir: String },
 }
@@ -120,7 +120,7 @@ pub struct IdisDay {
 /// 旧検知機のファイル 1 本 (`legacy_alc_files`)。`data` は生のバイトの標準 base64
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LegacyAlcFile {
-    /// `tdata` / `tdata_old`
+    /// `tdata` / `tdata_old` / `.` (`dir` の直下、0.5.19〜)
     pub folder: &'static str,
     /// `YYYYMMDD`
     pub date: String,
