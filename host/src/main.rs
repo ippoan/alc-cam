@@ -144,6 +144,8 @@ fn main() {
     let (upd_tx, upd_rx) = mpsc::channel::<(Out, Option<update::Outcome>)>();
     // 確認は 1 本ずつ・後回しの拡張は見る人 0 人で入れる・入れ替えた exe は見る人 0 人 (force なら今すぐ) で起動し直す
     let mut plan = update::Plan::new(VERSION, exe.as_deref().and_then(update::extension_version).as_deref());
+    // 拡張が動いている Chrome の版 (update_check に付いてくる。それまでは分からない)
+    let mut chrome: Option<u32> = None;
     // 拡張の入れ替えは見る人が居ない時だけ (再読み込みで配信が切れる)。更新のスレッドが見る
     let watching = Arc::new(AtomicUsize::new(0));
 
@@ -243,9 +245,10 @@ fn main() {
                 Some(v) => v.add_candidate(&candidate),
             },
             // 確認中に重ねて来たものは捨てる
-            Some(Ok(In::UpdateCheck)) => {
+            Some(Ok(In::UpdateCheck { chrome: c })) => {
+                chrome = c.or(chrome);
                 if let Some(force) = plan.request(false) {
-                    start_update(upd_tx.clone(), watching.clone(), force);
+                    start_update(upd_tx.clone(), watching.clone(), chrome, force);
                 }
             }
             // 画面共有の見る側から拡張経由で来たポインタ (config は要らない)
@@ -476,7 +479,7 @@ fn main() {
         if let Some(force) = remote_check.and_then(|f| plan.request(f)) {
             let how = if force { "見る側から強制の更新を頼まれました (見る人が居ても入れ替えます)" } else { "見る側から更新の確認を頼まれました" };
             out(Out::Log { message: how.into() });
-            start_update(upd_tx.clone(), watching.clone(), force);
+            start_update(upd_tx.clone(), watching.clone(), chrome, force);
         }
 
         // 通話: カメラ側の結果を話そうとした人へ。繋がらなければその人を外す
@@ -524,7 +527,7 @@ fn main() {
         // 後回しにした拡張: 見る人が 0 人になった巡で確認し直して入れる (拡張の 2 分後の確認し直しを待たない)
         if plan.on_idle(hub.len()) {
             out(Out::Log { message: "見る人が居なくなったので、後回しにした拡張の更新を入れます".into() });
-            start_update(upd_tx.clone(), watching.clone(), false);
+            start_update(upd_tx.clone(), watching.clone(), chrome, false);
         }
 
         // 入れ替えた exe で動き直す: 見る人が居ないときだけ (映像を切らない。force なら待たない)。
@@ -555,7 +558,7 @@ fn update_msg(state: &'static str, latest: Option<String>, message: String) -> O
 /// 自己更新は別スレッドで (落とす間も映像を止めない)。結果は `tx` へ。入れ替えは Windows だけ
 /// `tx` には (拡張へ返す update, 終わった確認の結果 (checking と版の情報が読めなかったときは None)) を送る。
 /// `force` は見る人が居ても拡張を入れ替える (見ている人の映像は拡張の読み込み直しで一度切れる)
-fn start_update(tx: mpsc::Sender<(Out, Option<update::Outcome>)>, watching: Arc<AtomicUsize>, force: bool) {
+fn start_update(tx: mpsc::Sender<(Out, Option<update::Outcome>)>, watching: Arc<AtomicUsize>, chrome: Option<u32>, force: bool) {
     if !cfg!(windows) {
         let _ = tx.send((update_msg("unsupported", None, "自己更新は Windows だけです".into()), None));
         return;
@@ -565,12 +568,12 @@ fn start_update(tx: mpsc::Sender<(Out, Option<update::Outcome>)>, watching: Arc<
         let busy = move || !force && watching.load(Ordering::Relaxed) > 0;
         let res = std::env::current_exe()
             .map_err(|e| format!("自分の場所が分かりません: {e}"))
-            .and_then(|exe| update::check(&update::GitHub::default(), VERSION, &exe, &busy));
+            .and_then(|exe| update::check(&update::GitHub::default(), VERSION, &exe, chrome, &busy));
         let _ = tx.send(match res {
             Ok(o) => {
                 let (state, message) = update::summarize(&o, force);
                 let extension_deferred = o.extension == update::Part::Deferred;
-                let extension_installed = o.extension == update::Part::Installed;
+                let extension_installed = matches!(o.extension, update::Part::Installed | update::Part::Adjusted);
                 let latest = Some(o.latest.clone());
                 let m = Out::Update {
                     state,

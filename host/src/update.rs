@@ -13,6 +13,10 @@
 //!      見る人が居る間は入れ替えない (拡張の再読み込みで配信が切れるので後回しにし、見る人が 0 人になった巡で
 //!      確認し直して入れる: `Plan`)。見る側の `force` (強制で切り替える) は見る人が居ても入れ替える。
 //!      入れ替えたら拡張がディスクの manifest の版の違いに気づいて `chrome.runtime.reload()` する
+//!   4. 拡張の manifest を、その PC の Chrome の版に合わせる (0.5.21〜。`fitted`)。Chrome 114 未満はサイドパネルを知らず、
+//!      chrome://extensions に注意を出すので、`sidePanel` の権限と `side_panel` を除く。114 以降なら元に戻す (Chrome が上がった PC)。
+//!      新しく入れるときは SHA256・版・ID を確かめた後に、版が同じでも確認のたびに見て、違うときだけ書き換える
+//!      (= 拡張の読み込み直しは書き換えた 1 回だけ)。Chrome の版は拡張が update_check に付ける。分からなければ触らない
 //!
 //! どこで失敗しても今の版のまま (2 つ目の rename が失敗したら 1 つ目を戻す)。
 //! 出る先は github.com と GitHub のファイル置き場 (*.githubusercontent.com) の https だけ (redirect 先も確かめる)。
@@ -24,6 +28,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use serde::Deserialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub const LATEST_URL: &str = "https://github.com/ippoan/alc-cam/releases/latest/download/alc-cam.json";
@@ -36,6 +41,8 @@ const MAX_ZIP: u64 = 16 * 1024 * 1024;
 /// 展開後の合計 (zip 爆弾よけ)
 const MAX_UNZIPPED: u64 = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
+/// サイドパネルのある Chrome
+const SIDE_PANEL_CHROME: u32 = 114;
 
 pub fn asset_url(version: &str, name: &str) -> String {
     format!("{RELEASE_BASE}/v{version}/{name}")
@@ -72,6 +79,8 @@ pub enum Part {
     UpToDate,
     /// 入れ替えた (host は次の起動から、拡張は再読み込みで)
     Installed,
+    /// 版はそのままで、manifest をこの PC の Chrome に合わせて書き換えた (拡張だけ。再読み込みで効く)
+    Adjusted,
     /// 見る人が居るので後で (拡張だけ)
     Deferred,
     /// 拡張が決まった場所に無い (別の場所から読み込んでいる)。触らない
@@ -132,12 +141,20 @@ pub fn ext_dir(exe: &Path) -> PathBuf {
     exe.with_file_name("extension")
 }
 
-/// 確認して、新しければ host と拡張を入れ替える。`busy` は見る人が居るか (拡張の入れ替えを延ばす。force なら常に false を渡す)
-pub fn check(fetch: &impl Fetch, current: &str, exe: &Path, busy: &dyn Fn() -> bool) -> Result<Outcome, String> {
-    check_with(fetch, current, exe, busy, &rename)
+/// 確認して、新しければ host と拡張を入れ替える。`busy` は見る人が居るか (拡張の入れ替えを延ばす。force なら常に false を渡す)。
+/// `chrome` は拡張が動いている Chrome の版 (分からなければ None)
+pub fn check(fetch: &impl Fetch, current: &str, exe: &Path, chrome: Option<u32>, busy: &dyn Fn() -> bool) -> Result<Outcome, String> {
+    check_with(fetch, current, exe, chrome, busy, &rename)
 }
 
-fn check_with(fetch: &impl Fetch, current: &str, exe: &Path, busy: &dyn Fn() -> bool, rename: Rename) -> Result<Outcome, String> {
+fn check_with(
+    fetch: &impl Fetch,
+    current: &str,
+    exe: &Path,
+    chrome: Option<u32>,
+    busy: &dyn Fn() -> bool,
+    rename: Rename,
+) -> Result<Outcome, String> {
     let body = fetch.get(LATEST_URL, MAX_JSON)?;
     let rel: Release = serde_json::from_slice(&body).map_err(|e| format!("版の情報が読めません: {e}"))?;
     if parse_version(&rel.version).is_none() {
@@ -148,7 +165,7 @@ fn check_with(fetch: &impl Fetch, current: &str, exe: &Path, busy: &dyn Fn() -> 
     } else {
         Part::UpToDate
     };
-    let extension = update_extension(fetch, &rel, &ext_dir(exe), busy, rename).unwrap_or_else(Part::Failed);
+    let extension = update_extension(fetch, &rel, &ext_dir(exe), chrome, busy, rename).unwrap_or_else(Part::Failed);
     Ok(Outcome { latest: rel.version, host, extension })
 }
 
@@ -194,10 +211,52 @@ fn read_manifest(dir: &Path) -> Result<Manifest, String> {
     serde_json::from_slice(&body).map_err(|e| format!("manifest.json が読めません: {e}"))
 }
 
-fn update_extension(fetch: &impl Fetch, rel: &Release, dir: &Path, busy: &dyn Fn() -> bool, rename: Rename) -> Result<Part, String> {
+/// manifest.json をその版の Chrome に合わせたもの。今のままでよい・Chrome の版が分からない・形が違うなら None
+fn fitted(body: &[u8], chrome: Option<u32>) -> Option<Vec<u8>> {
+    let chrome = chrome?;
+    let before: Value = serde_json::from_slice(body).ok()?;
+    let mut after = before.clone();
+    let permissions = after.get_mut("permissions")?.as_array_mut()?;
+    permissions.retain(|p| p != "sidePanel");
+    if chrome < SIDE_PANEL_CHROME {
+        after.as_object_mut()?.remove("side_panel");
+    } else if before["permissions"].as_array()?.iter().any(|p| p == "sidePanel") && before.get("side_panel").is_some() {
+        return None;
+    } else {
+        permissions.push("sidePanel".into());
+        after["side_panel"] = json!({ "default_path": "panel.html" });
+    }
+    (after != before).then(|| serde_json::to_vec_pretty(&after).ok()).flatten()
+}
+
+/// 今入っている拡張 (版は最新) の manifest を Chrome に合わせる
+fn adjust_extension(dir: &Path, cur: &Manifest, chrome: Option<u32>, busy: &dyn Fn() -> bool, rename: Rename) -> Result<Part, String> {
+    let path = dir.join("manifest.json");
+    let Some(body) = fs::read(&path).ok().and_then(|b| fitted(&b, chrome)) else { return Ok(Part::UpToDate) };
+    if extension_id(&cur.key).as_deref() != Some(EXT_ID) {
+        return Ok(Part::UpToDate);
+    }
+    if busy() {
+        return Ok(Part::Deferred);
+    }
+    // 拡張のフォルダの外に書いてから置き換える (途中で落ちても元の manifest が残る。残りは `cleanup` が消す)
+    let new = sibling(dir, &format!(".new-{}", std::process::id()));
+    let res = fs::write(&new, body).and_then(|()| rename(&new, &path));
+    let _ = fs::remove_file(&new);
+    res.map(|()| Part::Adjusted).map_err(|e| format!("拡張の manifest.json を書き換えられません (今のまま): {e}"))
+}
+
+fn update_extension(
+    fetch: &impl Fetch,
+    rel: &Release,
+    dir: &Path,
+    chrome: Option<u32>,
+    busy: &dyn Fn() -> bool,
+    rename: Rename,
+) -> Result<Part, String> {
     let Ok(cur) = read_manifest(dir) else { return Ok(Part::Missing) };
     if !is_newer(&cur.version, &rel.version) {
-        return Ok(Part::UpToDate);
+        return adjust_extension(dir, &cur, chrome, busy, rename);
     }
     if busy() {
         return Ok(Part::Deferred);
@@ -213,6 +272,10 @@ fn update_extension(fetch: &impl Fetch, rel: &Release, dir: &Path, busy: &dyn Fn
         }
         if extension_id(&m.key).as_deref() != Some(EXT_ID) {
             return Err("拡張の zip の ID が違うので入れ替えません".into());
+        }
+        let path = staged.join("manifest.json");
+        if let Some(body) = fs::read(&path).ok().and_then(|b| fitted(&b, chrome)) {
+            fs::write(&path, body).map_err(|e| format!("拡張の manifest.json を書き換えられません: {e}"))?;
         }
         // 落としている間に見る人が来た
         if busy() {
@@ -383,6 +446,7 @@ pub fn summarize(o: &Outcome, force: bool) -> (&'static str, String) {
             Part::Installed if what == "host" && force => notes.push(format!("host を v{v} にしました (今すぐ起動し直します)")),
             Part::Installed if what == "host" => notes.push(format!("host を v{v} にしました (見る人が居ないときに起動し直します)")),
             Part::Installed => notes.push(format!("拡張を v{v} にしました (再読み込みします)")),
+            Part::Adjusted => notes.push("拡張の設定をこの Chrome の版に合わせました (再読み込みします)".into()),
             Part::Deferred => notes.push(format!("拡張の v{v} は見る人が居なくなったら入れます")),
             Part::Missing => notes.push("拡張が host の隣の extension フォルダに無いので、拡張は更新しません".into()),
             Part::UpToDate => {}
@@ -390,7 +454,7 @@ pub fn summarize(o: &Outcome, force: bool) -> (&'static str, String) {
     }
     let state = if matches!(o.host, Part::Failed(_)) || matches!(o.extension, Part::Failed(_)) {
         "failed"
-    } else if o.host == Part::Installed || o.extension == Part::Installed {
+    } else if o.host == Part::Installed || matches!(o.extension, Part::Installed | Part::Adjusted) {
         "installed"
     } else if o.extension == Part::Deferred {
         "deferred"
@@ -568,7 +632,7 @@ mod tests {
 
         // 見る人が居るので拡張は後回し。exe は入れ替えたが、起動し直すのは拡張を入れてから
         assert_eq!(p.request(false), Some(false));
-        let o = check(&fake, "0.3.0", &exe, BUSY).unwrap();
+        let o = check(&fake, "0.3.0", &exe, None, BUSY).unwrap();
         assert_eq!((&o.host, &o.extension), (&Part::Installed, &Part::Deferred));
         p.finished(Some(&o));
         assert!(!p.on_idle(1), "まだ見ている");
@@ -579,7 +643,7 @@ mod tests {
         assert!(!p.on_idle(0));
         assert_eq!(p.request(false), None);
         assert!(!p.should_restart(0, true), "確認中");
-        let o = check(&fake, "0.3.0", &exe, IDLE).unwrap();
+        let o = check(&fake, "0.3.0", &exe, None, IDLE).unwrap();
         assert_eq!(o.extension, Part::Installed);
         assert_eq!(fs::read_to_string(d.join("extension/background.js")).unwrap(), "new");
         p.finished(Some(&o));
@@ -624,7 +688,7 @@ mod tests {
         let mut p = Plan::default();
         assert_eq!(p.request(true), Some(true));
         // force の確認は見る人を数えない (main は busy に常に false を渡す)
-        let o = check(&fake, "0.3.0", &exe, IDLE).unwrap();
+        let o = check(&fake, "0.3.0", &exe, None, IDLE).unwrap();
         assert_eq!((&o.host, &o.extension), (&Part::Installed, &Part::Installed));
         assert!(summarize(&o, true).1.contains("今すぐ起動し直します"));
         assert_eq!(fs::read_to_string(d.join("extension/background.js")).unwrap(), "new");
@@ -673,7 +737,7 @@ mod tests {
     fn installs_both_and_cleans_up() {
         let (d, exe) = site("install");
         let fake = Fake::new("0.3.1", b"v0.3.1", &new_ext("0.3.1"));
-        let o = check(&fake, "0.3.0", &exe, IDLE).unwrap();
+        let o = check(&fake, "0.3.0", &exe, None, IDLE).unwrap();
         assert_eq!(o, Outcome { latest: "0.3.1".into(), host: Part::Installed, extension: Part::Installed });
         assert_eq!(summarize(&o, false).0, "installed");
         assert_eq!(fs::read(&exe).unwrap(), b"v0.3.1");
@@ -689,7 +753,7 @@ mod tests {
     fn up_to_date_does_not_download() {
         let (_, exe) = site("same");
         let fake = Fake::new("0.3.0", b"x", b"x");
-        let o = check(&fake, "0.3.0", &exe, IDLE).unwrap();
+        let o = check(&fake, "0.3.0", &exe, None, IDLE).unwrap();
         assert_eq!((o.host, o.extension), (Part::UpToDate, Part::UpToDate));
         assert_eq!(*fake.asked.borrow(), vec![LATEST_URL.to_string()]);
     }
@@ -698,7 +762,7 @@ mod tests {
     fn extension_waits_while_watched() {
         let (d, exe) = site("busy");
         let fake = Fake::new("0.3.1", b"v0.3.1", &new_ext("0.3.1"));
-        let o = check(&fake, "0.3.0", &exe, BUSY).unwrap();
+        let o = check(&fake, "0.3.0", &exe, None, BUSY).unwrap();
         // host は入れ替える (次の起動から)。拡張は落としもしない
         assert_eq!((&o.host, &o.extension), (&Part::Installed, &Part::Deferred));
         assert_eq!(summarize(&o, false).0, "installed");
@@ -707,12 +771,12 @@ mod tests {
 
         // 見る人が居るまま確認し直す: 入れ替え済みの exe は落とし直さない
         fake.asked.borrow_mut().clear();
-        let o = check(&fake, "0.3.0", &exe, BUSY).unwrap();
+        let o = check(&fake, "0.3.0", &exe, None, BUSY).unwrap();
         assert_eq!((&o.host, &o.extension), (&Part::Installed, &Part::Deferred));
         assert_eq!(*fake.asked.borrow(), vec![LATEST_URL.to_string()]);
 
         // host が既に新しく、拡張だけ待ち
-        let o = check(&fake, "0.3.1", &exe, BUSY).unwrap();
+        let o = check(&fake, "0.3.1", &exe, None, BUSY).unwrap();
         assert_eq!(summarize(&o, false).0, "deferred");
     }
 
@@ -720,7 +784,7 @@ mod tests {
     fn sha_mismatch_keeps_current() {
         let (d, exe) = site("sha");
         let fake = Fake::with_sha("0.3.1", b"tampered", &sha256_hex(b"other"), &new_ext("0.3.1"), &sha256_hex(b"other"));
-        let o = check(&fake, "0.3.0", &exe, IDLE).unwrap();
+        let o = check(&fake, "0.3.0", &exe, None, IDLE).unwrap();
         assert!(matches!(&o.host, Part::Failed(e) if e.contains("SHA256")));
         assert!(matches!(&o.extension, Part::Failed(e) if e.contains("SHA256")));
         assert_eq!(summarize(&o, false).0, "failed");
@@ -741,7 +805,7 @@ mod tests {
             (make_zip(&[("../escape.js", "x")]), "展開"),
         ] {
             let fake = Fake::new("0.3.1", b"v0.3.1", &zip);
-            let o = check(&fake, "0.3.1", &exe, IDLE).unwrap();
+            let o = check(&fake, "0.3.1", &exe, None, IDLE).unwrap();
             assert!(matches!(&o.extension, Part::Failed(e) if e.contains(what)), "{what}: {o:?}");
             assert_eq!(fs::read_to_string(d.join("extension/background.js")).unwrap(), "old");
             assert_eq!(names(&d), ["alc-cam-host.exe", "extension"]);
@@ -749,12 +813,119 @@ mod tests {
         assert!(!d.parent().unwrap().join("escape.js").exists());
     }
 
+    const REAL_MANIFEST: &str = include_str!("../../extension/manifest.json");
+
+    fn real_manifest(version: &str) -> Value {
+        let mut m: Value = serde_json::from_str(REAL_MANIFEST).unwrap();
+        m["version"] = version.into();
+        m
+    }
+
+    fn on_disk(d: &Path) -> Value {
+        serde_json::from_slice(&fs::read(d.join("extension/manifest.json")).unwrap()).unwrap()
+    }
+
+    /// 権限の並びは意味が無いので揃える
+    fn sorted(mut m: Value) -> Value {
+        m["permissions"].as_array_mut().unwrap().sort_by_key(|p| p.to_string());
+        m
+    }
+
+    #[test]
+    fn manifest_fits_the_chrome_version_and_back() {
+        let full = real_manifest("0.3.1");
+        let bytes = |m: &Value| serde_json::to_vec(m).unwrap();
+        let old: Value = serde_json::from_slice(&fitted(&bytes(&full), Some(109)).unwrap()).unwrap();
+        // 除くのは 2 つだけ。ほか (key = ID・版・ほかの権限) はそのまま
+        let mut want = full.clone();
+        want.as_object_mut().unwrap().remove("side_panel");
+        want["permissions"].as_array_mut().unwrap().retain(|p| p != "sidePanel");
+        assert_eq!(old, want);
+        assert_eq!(old["key"], full["key"]);
+        assert!(!old.to_string().to_lowercase().contains("sidepanel"));
+        // Chrome が上がったら、配っている物と同じに戻る
+        let back: Value = serde_json::from_slice(&fitted(&bytes(&old), Some(114)).unwrap()).unwrap();
+        assert_eq!(sorted(back), sorted(full.clone()));
+        // 合っている・版が分からない・形が違うなら触らない
+        assert_eq!(fitted(&bytes(&full), Some(114)), None);
+        assert_eq!(fitted(&bytes(&full), Some(150)), None);
+        assert_eq!(fitted(&bytes(&old), Some(113)), None);
+        assert_eq!(fitted(&bytes(&full), None), None);
+        assert_eq!(fitted(&bytes(&old), None), None);
+        for body in ["", "[]", "{}", r#"{"permissions":"x"}"#] {
+            assert_eq!(fitted(body.as_bytes(), Some(109)), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn same_version_is_adjusted_only_once() {
+        let (d, exe) = site("adjust");
+        // 古い host が 0.3.1 の拡張をそのまま入れた後
+        fs::write(d.join("extension/manifest.json"), real_manifest("0.3.1").to_string()).unwrap();
+        let fake = Fake::new("0.3.1", b"x", b"x");
+        let run = |chrome, busy| check(&fake, "0.3.1", &exe, chrome, busy).unwrap().extension;
+        assert_eq!(run(None, IDLE), Part::UpToDate);
+        assert_eq!(run(Some(109), BUSY), Part::Deferred);
+        assert_eq!(on_disk(&d), real_manifest("0.3.1"));
+        assert_eq!(run(Some(109), IDLE), Part::Adjusted);
+        assert!(on_disk(&d).get("side_panel").is_none());
+        assert_eq!(extension_version(&exe).as_deref(), Some("0.3.1"));
+        // 2 回目からは何もしない (拡張の読み込み直しが繰り返されない)
+        assert_eq!(run(Some(109), IDLE), Part::UpToDate);
+        assert_eq!(run(None, IDLE), Part::UpToDate);
+        // Chrome が上がったら 1 回だけ戻す
+        assert_eq!(run(Some(120), IDLE), Part::Adjusted);
+        assert_eq!(sorted(on_disk(&d)), sorted(real_manifest("0.3.1")));
+        assert_eq!(run(Some(120), IDLE), Part::UpToDate);
+        // ほかのファイルと exe はそのまま。zip も exe も落とさない
+        assert_eq!(fs::read_to_string(d.join("extension/background.js")).unwrap(), "old");
+        assert_eq!(names(&d), ["alc-cam-host.exe", "extension"]);
+        assert_eq!(names(&d.join("extension")), ["background.js", "manifest.json"]);
+        assert!(fake.asked.borrow().iter().all(|u| u == LATEST_URL));
+        let o = Outcome { latest: "0.3.1".into(), host: Part::UpToDate, extension: Part::Adjusted };
+        assert_eq!(summarize(&o, false).0, "installed");
+    }
+
+    #[test]
+    fn new_version_is_installed_already_fitted() {
+        let zip = make_zip(&[("manifest.json", &real_manifest("0.3.1").to_string()), ("background.js", "new")]);
+        for (chrome, has_side_panel) in [(Some(109), false), (Some(114), true), (None, true)] {
+            let (d, exe) = site("fit-new");
+            // SHA256 は配っている zip のまま照合する
+            let fake = Fake::new("0.3.1", b"v0.3.1", &zip);
+            assert_eq!(check(&fake, "0.3.0", &exe, chrome, IDLE).unwrap().extension, Part::Installed);
+            assert_eq!(on_disk(&d).get("side_panel").is_some(), has_side_panel, "{chrome:?}");
+            assert_eq!(fs::read_to_string(d.join("extension/background.js")).unwrap(), "new");
+            // 続けて確認しても書き換えない
+            assert_eq!(check(&fake, "0.3.1", &exe, chrome, IDLE).unwrap().extension, Part::UpToDate);
+        }
+    }
+
+    #[test]
+    fn failed_adjust_keeps_the_manifest_and_other_extensions_are_left_alone() {
+        let (d, exe) = site("adjust-fail");
+        let full = real_manifest("0.3.1").to_string();
+        fs::write(d.join("extension/manifest.json"), &full).unwrap();
+        let fake = Fake::new("0.3.1", b"x", b"x");
+        let fail = |_: &Path, _: &Path| Err(io::Error::other("busy"));
+        let o = check_with(&fake, "0.3.1", &exe, Some(109), IDLE, &fail).unwrap();
+        assert!(matches!(o.extension, Part::Failed(_)));
+        assert_eq!(fs::read_to_string(d.join("extension/manifest.json")).unwrap(), full);
+        assert_eq!(names(&d), ["alc-cam-host.exe", "extension"]);
+        // 別の ID の拡張
+        let mut other = real_manifest("0.3.1");
+        other["key"] = base64::engine::general_purpose::STANDARD.encode(b"another key").into();
+        fs::write(d.join("extension/manifest.json"), other.to_string()).unwrap();
+        assert_eq!(check(&fake, "0.3.1", &exe, Some(109), IDLE).unwrap().extension, Part::UpToDate);
+        assert_eq!(on_disk(&d), other);
+    }
+
     #[test]
     fn missing_extension_dir_is_left_alone() {
         let (d, exe) = site("missing-ext");
         fs::remove_dir_all(d.join("extension")).unwrap();
         let fake = Fake::new("0.3.0", b"x", &new_ext("0.3.0"));
-        let o = check(&fake, "0.3.0", &exe, IDLE).unwrap();
+        let o = check(&fake, "0.3.0", &exe, None, IDLE).unwrap();
         assert_eq!(o.extension, Part::Missing);
         assert_eq!(summarize(&o, false).0, "latest");
         assert!(!d.join("extension").exists());
@@ -765,11 +936,11 @@ mod tests {
         let (d, exe) = site("broken");
         let mut fake = Fake::new("0.3.1", b"", b"");
         fake.files.insert(LATEST_URL.into(), b"<html>".to_vec());
-        assert!(check(&fake, "0.3.0", &exe, IDLE).is_err());
+        assert!(check(&fake, "0.3.0", &exe, None, IDLE).is_err());
         fake.files.insert(LATEST_URL.into(), br#"{"version":"latest","host_sha256":"","extension_sha256":""}"#.to_vec());
-        assert!(check(&fake, "0.3.0", &exe, IDLE).is_err());
+        assert!(check(&fake, "0.3.0", &exe, None, IDLE).is_err());
         fake.files.clear();
-        assert!(check(&fake, "0.3.0", &exe, IDLE).is_err());
+        assert!(check(&fake, "0.3.0", &exe, None, IDLE).is_err());
         assert_eq!(fs::read(&exe).unwrap(), b"v0.3.0");
         assert_eq!(names(&d), ["alc-cam-host.exe", "extension"]);
     }
@@ -790,7 +961,7 @@ mod tests {
         let (d, exe) = site("rollback");
         let fake = Fake::new("0.3.1", b"v0.3.1", &new_ext("0.3.1"));
         let calls = RefCell::new(0);
-        let o = check_with(&fake, "0.3.0", &exe, IDLE, &fail_second(&calls)).unwrap();
+        let o = check_with(&fake, "0.3.0", &exe, None, IDLE, &fail_second(&calls)).unwrap();
         assert!(matches!(o.host, Part::Failed(_)) && matches!(o.extension, Part::Failed(_)), "{o:?}");
         // host・拡張それぞれ 3 回 (退ける・置く (失敗)・戻す)
         assert_eq!(*calls.borrow(), 6);

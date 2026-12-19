@@ -125,6 +125,10 @@ runner のユーザーに入れ、自己更新の書き換えを真似て `msiex
   **見る人が居る間は入れ替えない** (後回しにし、見る人が 0 人になったところで host が入れる。0.4.9〜)。
   見る側の「強制で切り替える」(`force`) は見る人が居ても入れ替え、host も起動し直す (見ている映像は一度切れる)。
   拡張はディスクの manifest.json の版が動いている版と違えば `chrome.runtime.reload()` で読み込み直す
+- **拡張の manifest** (0.5.21〜): 配る zip は 1 つで、host がその PC の Chrome の版に合わせる。114 未満 (Windows 7 の Chrome 109) は
+  サイドパネルを知らず chrome://extensions に注意を出すので、`sidePanel` の権限と `side_panel` を除く (画面は吹き出しで出る)。114 以降なら
+  そのまま、除いた後に Chrome が上がったら元に戻す。SHA256 は配っている zip のまま照合し、その後で書き換える。版が同じでも確認のたびに見て、
+  違うときだけ書き換え、拡張が 1 回だけ読み込み直す。Chrome の版は拡張が `update_check` に付け、分からなければ触らない
 
 どこで失敗しても今の版のまま動く (2 つ目の rename が失敗したら 1 つ目を戻す)。出る先は github.com と `*.githubusercontent.com` の https だけ
 (redirect 先も確かめる)。パネルの「host 更新」に拡張と host の版と結果が出る。

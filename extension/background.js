@@ -384,11 +384,12 @@ function reportUpdate(msg) {
 
 // host が拡張のフォルダを入れ替えていたら (ディスクの manifest.json の版が動いている版と違う) 読み込み直す。
 // 見る人が居る間は待つ (host も見る人が居る間は入れ替えない。次の確認か worker の起き直しで拾う)。
-// `now`: host がたった今入れ替えた (host が見る人を数えて決めたこと、または強制) ので待たない
+// `now`: host がたった今入れ替えた (host が見る人を数えて決めたこと、または強制) ので待たない。版が同じでも読み込み直す
+// (manifest を Chrome の版に合わせて書き換えた。host は違うときだけ書き換えるので、読み込み直しは 1 回で終わる)
 async function reloadIfUpdatedOnDisk(now = false) {
   try {
     const disk = await (await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' })).json();
-    if (disk.version === chrome.runtime.getManifest().version || (!now && viewerCount())) return;
+    if (!now && (disk.version === chrome.runtime.getManifest().version || viewerCount())) return;
     console.log(`拡張を v${disk.version} に読み込み直します`);
     chrome.runtime.reload();
   } catch (e) {
@@ -404,11 +405,13 @@ function updateFailed(label) {
 
 /** @returns {string} 何をしたか (点呼の画面に返す) */
 function checkHostUpdate() {
+  // host は拡張の manifest をこの Chrome の版に合わせる (114 未満はサイドパネルを知らず、注意が出る。0.5.21〜)
+  const updateCheck = { type: 'update_check', ...(chromeMajor && { chrome: chromeMajor }) };
   // カメラが複数でも、確認と exe の入れ替えは 1 つの host に任せる (同じ exe を 2 つの host が同時に入れ替えない)。
   // 他の host は古い版のまま動き続け、次に起動し直したとき (待機・停止・Chrome の再起動・拡張の読み込み直し) に新しい exe で動く
   const ready = [...relays.values()].find((r) => r.hostReady);
   if (ready) {
-    ready.host.send({ type: 'update_check' });
+    ready.host.send(updateCheck);
     return `確認を始めました (配信中の host: ${ready.settings.name})`;
   }
   // 配信の host が起動中: 次の回に回す
@@ -429,6 +432,7 @@ function checkHostUpdate() {
   port.onMessage.addListener((msg) => {
     if (msg.type !== 'update') return;
     heard = true;
+    clearTimeout(legacy);
     if (reportUpdate(msg)) {
       clearTimeout(timer);
       port.disconnect();
@@ -439,7 +443,7 @@ function checkHostUpdate() {
     clearTimeout(legacy);
     updateFailed(`更新を確認できません: ${chrome.runtime.lastError?.message ?? 'host が終了しました'}`);
   });
-  port.postMessage({ type: 'update_check' });
+  port.postMessage(updateCheck);
   return '確認を始めました (確認のためだけに host を起動)';
 }
 
@@ -755,6 +759,11 @@ chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
 
 chrome.runtime.onStartup.addListener(resync);
 chrome.runtime.onInstalled.addListener(resync);
+// 入れた・読み込み直した直後 (サイドパネルの無い Chrome) と Chrome が上がったとき: 6 時間待たずに確認し、host に manifest を合わせさせる。
+// 合わせると読み込み直してもう 1 回ここに来るが、次の確認では書き換わらないので続かない
+chrome.runtime.onInstalled.addListener((d) => {
+  if (!chrome.sidePanel || d?.reason === 'chrome_update') chrome.alarms.create(UPDATE_RETRY_ALARM, { delayInMinutes: 1 });
+});
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === ALARM) resync();
 reloadIfUpdatedOnDisk();
