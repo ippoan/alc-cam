@@ -44,7 +44,8 @@
 // (カメラの host とは別)、一覧と取り出しを頼む。接続先と資格情報は host の idis.json にだけある。lib/idis.js
 //
 // 旧アルコール検知機の記録 (0.5.18〜): 検知機の PC で開いた alc の画面が {type:'legacy_alc_read', dir} で頼む。このためだけに host を
-// 起動して直近 7 日分のファイルを読み、そのまま返す (画面が表にして、見ている別の PC へ返す)。Chrome 109・担当カメラの無い PC で使う。docs/extension-messages.md
+// 起動して直近 7 日分のファイルを読み、そのまま返す (画面が表にして、見ている別の PC へ返す)。Chrome 109・担当カメラの無い PC で使う。
+// そのフォルダは {type:'legacy_alc_pick'} (0.5.20〜) で、host が出す Windows の窓から選べる。docs/extension-messages.md
 //
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
 // 配信中なら動いている host へ、そうでなければ (停止・待機・担当カメラ待ち) 確認のためだけに起動し、答えが来たら切る。
@@ -448,7 +449,16 @@ function checkHostUpdate() {
 const relays = new Map();
 /** カメラ id → その中継を作った設定 (JSON)。同じなら繋ぎ直さない */
 const relayKeys = new Map();
-let chain = Promise.resolve();
+// worker は止まって起き直すたびに状態が空に戻る (Chrome 109 では 30 秒ごと)。前の worker が書いた host の版と更新の結果だけは引き継ぐ
+let chain = chrome.storage.session
+  .get(STATUS_KEY)
+  .then(({ [STATUS_KEY]: prev }) => {
+    if (!status.hostVersion && prev?.hostVersion) status.hostVersion = prev.hostVersion;
+    if (!status.updateState && prev?.updateState && prev.updateState !== 'checking') {
+      Object.assign(status, { update: prev.update, updateState: prev.updateState, updateAt: prev.updateAt });
+    }
+  })
+  .catch((e) => console.warn('storage.session', e));
 
 /** 全部のカメラの見る人の数 */
 const viewerCount = () => [...relays.values()].reduce((n, r) => n + r.viewers.size, 0);
@@ -650,32 +660,61 @@ function sendPointer(viewerId, pointer) {
 
 // ---- 旧アルコール検知機の記録 ----------------------------------------------
 
-const LEGACY_ALC_TIMEOUT_MS = 10_000;
+const LEGACY_READ_TIMEOUT_MS = 10_000;
+// host は 4 分半で窓を閉じて取り消しを返す。Chrome は 1 件の処理が 5 分を超えた service worker を止めるので、その手前で諦める
+const LEGACY_PICK_TIMEOUT_MS = 285_000;
 
-/** host を 1 回だけ起動して、dir の下の tdata・tdata_old の直近 7 日分を読む。答えが来たら切る */
-async function readLegacyAlc(dir) {
-  if (typeof dir !== 'string' || !dir.trim() || dir.length > 500) return { ok: false, error: 'フォルダは 1〜500 文字で指定してください' };
+/**
+ * host を 1 回だけ起動して msg を頼み、答えが来たら切る。host が動いている間は port が worker を生かす (Chrome 105〜)。
+ * @param {(m: object) => object | undefined} parse その要求の答えなら返事に直す
+ * @param {number | undefined} tabId 頼んだ画面のタブ。閉じたら待たずに切る (host も終わる)
+ */
+function askHost(msg, parse, { timeoutMs, timeoutError, tabId }) {
   return new Promise((resolve) => {
     const id = crypto.randomUUID();
     const port = chrome.runtime.connectNative(HOST_NAME);
     const finish = (r) => {
       clearTimeout(timer);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
       port.disconnect();
       resolve(r);
     };
-    // 0.5.17 までの host は知らない要求に log しか返さない
-    const timer = setTimeout(
-      () => finish({ ok: false, error: 'host から答えがありません。host が古いかもしれません。host を更新してください' }),
-      LEGACY_ALC_TIMEOUT_MS,
-    );
+    const fail = (error) => finish({ ok: false, error });
+    const timer = setTimeout(() => fail(timeoutError), timeoutMs);
+    const onRemoved = (closed) => closed === tabId && fail('画面が閉じました');
+    chrome.tabs.onRemoved.addListener(onRemoved);
     port.onMessage.addListener((m) => {
+      if (m.type === 'ready') report({ hostVersion: m.version });
+      // 頼んだのはこの 1 通だけなので、読めないと言われたら要求を知らない古い host
+      if (m.type === 'log' && m.message?.startsWith('読めないメッセージ')) fail('host が古いので使えません。host を更新してください');
       if (m.id !== id) return;
-      if (m.type === 'legacy_alc_files') finish({ ok: true, files: m.files, skipped: m.skipped });
-      if (m.type === 'legacy_alc_error') finish({ ok: false, error: m.message });
+      if (m.type === 'legacy_alc_error') return fail(m.message);
+      const r = parse(m);
+      if (r) finish(r);
     });
-    port.onDisconnect.addListener(() => finish({ ok: false, error: `host に繋がりません: ${chrome.runtime.lastError?.message ?? 'host が終了しました'}` }));
-    port.postMessage({ type: 'legacy_alc_read', id, dir });
+    port.onDisconnect.addListener(() => fail(`host に繋がりません: ${chrome.runtime.lastError?.message ?? 'host が終了しました'}`));
+    port.postMessage({ ...msg, id });
   });
+}
+
+/** dir の下の tdata・tdata_old と dir 直下の、直近 7 日分を読む */
+async function readLegacyAlc(dir, tabId) {
+  if (typeof dir !== 'string' || !dir.trim() || dir.length > 500) return { ok: false, error: 'フォルダは 1〜500 文字で指定してください' };
+  return askHost(
+    { type: 'legacy_alc_read', dir },
+    (m) => m.type === 'legacy_alc_files' && { ok: true, files: m.files, skipped: m.skipped },
+    { timeoutMs: LEGACY_READ_TIMEOUT_MS, timeoutError: 'host から答えがありません。共有フォルダなら、相手の PC が動いているか確かめてください', tabId },
+  );
+}
+
+/** Windows のフォルダ選択の窓で選んでもらう。取り消しは dir: null */
+async function pickLegacyAlc(dir = '', tabId) {
+  if (typeof dir !== 'string' || dir.length > 500) return { ok: false, error: 'フォルダは 500 文字までで指定してください' };
+  return askHost(
+    { type: 'legacy_alc_pick', dir },
+    (m) => m.type === 'legacy_alc_picked' && { ok: true, dir: m.dir },
+    { timeoutMs: LEGACY_PICK_TIMEOUT_MS, timeoutError: 'フォルダを選ぶ窓から答えがありません', tabId },
+  );
 }
 
 async function onExternal(msg, sender) {
@@ -691,7 +730,8 @@ async function onExternal(msg, sender) {
     const p = parsePointerMessage(msg, sender);
     return p ? { ok: true, via: sendPointer(p.viewerId, p.pointer) } : { ok: false, error: 'pointer' };
   }
-  if (msg?.type === 'legacy_alc_read') return readLegacyAlc(msg.dir);
+  if (msg?.type === 'legacy_alc_read') return readLegacyAlc(msg.dir, sender.tab?.id);
+  if (msg?.type === 'legacy_alc_pick') return pickLegacyAlc(msg.dir, sender.tab?.id);
   if (msg?.type === 'cam_status') return { ok: true, status: await snapshot() };
   // IDIS の NVR の録画 (0.5.9〜。パネルの欄と同じ idisRequest)。Windows 7 (サイドパネルの無い Chrome) では使わない
   if (msg?.type === 'cam_idis') {

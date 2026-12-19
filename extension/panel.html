@@ -10,6 +10,17 @@
     <h1>alc-cam 拠点中継</h1>
     <button id="toggle" type="button">開始</button>
   </header>
+
+  <!-- サイドパネルの無い Chrome (Windows 7 の Chrome 109) の吹き出しだけに出す。そのときは下の残りを全部隠す (panel.css の html.popup) -->
+  <section id="popup">
+    <dl>
+      <div><dt>拡張</dt><dd id="pop-ext">-</dd></div>
+      <div><dt>host</dt><dd id="pop-host">-</dd></div>
+    </dl>
+    <button id="pop-check" type="button">今すぐ確認</button>
+    <p id="pop-update"></p>
+  </section>
+
   <p class="note">配信はパネルを閉じても続きます (Chrome が動いている間ずっと)。「停止」で止めます。
     拠点とカメラは点呼の画面 (alc.ippoan.org) を開くと届く鍵で、録画の画面の紐づけから決まります。</p>
 
