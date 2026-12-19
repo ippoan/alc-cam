@@ -1,4 +1,5 @@
 //! 旧アルコール検知機の測定の記録 (`<dir>/tdata/YYYYMMDD.dat` と `<dir>/tdata_old/YYYYMMDD.dat`) を読む (0.5.18〜)。
+//! 日付のファイルが下位フォルダ無しで直接並ぶ形 (`<dir>/YYYYMMDD.dat`、過ぎた日は `.datr`) も読み、folder を `"."` で返す (0.5.19〜)。
 //!
 //! - 読むだけ。書かない・消さない。std の `File::open` は Windows で読み・書き・削除を他へ許したまま開くので、検知機の書き込みを妨げない
 //! - 見るのはこの PC の今日を含む 7 日分の決まった名前だけ (フォルダの一覧は取らない)。リンクはたどらない
@@ -8,17 +9,22 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::native::{LegacyAlcFile, LegacyAlcSkipped, Out};
 
+/// `dir` の下の、在れば読むフォルダ
 const FOLDERS: [&str; 2] = ["tdata", "tdata_old"];
+/// `dir` 直下のファイルの folder の値
+const FLAT: &str = ".";
 /// 今日を含む日数
 const DAYS: usize = 7;
-/// 1 本の上限。7 日 × 2 フォルダが全部この大きさでも、base64 で約 600KB = Chrome が host から受ける 1 通の上限 (1MB) に収まる
+/// 1 本の上限
 const MAX_BYTES: u64 = 32 * 1024;
+/// 全部の合計の上限。base64 で約 920KB = Chrome が host から受ける 1 通の上限 (1MB) に収まる
+const MAX_TOTAL: usize = 21 * MAX_BYTES as usize;
 
 type Date = (u16, u16, u16);
 
@@ -32,31 +38,51 @@ pub fn answer(id: String, dir: &str) -> Out {
 
 fn read(dir: &Path, today: Date) -> Result<(Vec<LegacyAlcFile>, Vec<LegacyAlcSkipped>), String> {
     if !dir.is_absolute() {
-        return Err("フォルダはドライブ名から始まる形で指定してください".into());
+        return Err("フォルダはドライブ名か \\\\ から始まる形で指定してください".into());
+    }
+    // dir 自身はリンクでも共有フォルダでもよい (指定された場所そのもの)
+    match fs::metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(format!("指定のフォルダを開けません ({:?})", e.kind())),
+        _ => return Err("指定のフォルダが見つかりません".into()),
     }
     let dates: Vec<String> = std::iter::successors(Some(today), |d| Some(previous_day(*d)))
         .take(DAYS)
         .map(|(y, m, d)| format!("{y:04}{m:02}{d:02}"))
         .collect();
+    // symlink_metadata なので、リンク (ジャンクションも) は is_dir にならない
+    let mut places: Vec<(&'static str, PathBuf, &str)> = FOLDERS
+        .map(|f| (f, dir.join(f), "dat"))
+        .into_iter()
+        .filter(|(_, p, _)| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+        .collect();
+    let found = !places.is_empty();
+    // 今日の .dat は日が変わると .datr に名前が変わる。この順なら、読んでいる間に変わっても取りこぼさない
+    places.extend(["dat", "datr"].map(|ext| (FLAT, dir.to_owned(), ext)));
     let (mut files, mut skipped) = (Vec::new(), Vec::new());
-    let mut found = false;
-    for folder in FOLDERS {
-        let path = dir.join(folder);
-        // symlink_metadata なので、リンク (ジャンクションも) は is_dir にならない
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-            continue;
-        }
-        found = true;
-        for date in &dates {
-            match read_file(&path.join(format!("{date}.dat"))) {
-                Ok(None) => {}
-                Ok(Some(body)) => files.push(LegacyAlcFile { folder, date: date.clone(), data: STANDARD.encode(body) }),
-                Err(reason) => skipped.push(LegacyAlcSkipped { folder, date: date.clone(), reason }),
-            }
+    let mut total = 0;
+    // 合計の上限に当たったら古い日を落とすので、新しい日から
+    for date in &dates {
+        for (folder, path, ext) in &places {
+            let reason = match read_file(&path.join(format!("{date}.{ext}"))) {
+                Ok(None) => continue,
+                Ok(Some(body)) if total + body.len() <= MAX_TOTAL => {
+                    total += body.len();
+                    files.push(LegacyAlcFile { folder, date: date.clone(), data: STANDARD.encode(body) });
+                    continue;
+                }
+                Ok(Some(_)) => {
+                    // ここから後ろ (古い日) は、小さくても入れない
+                    total = MAX_TOTAL;
+                    "合計の上限を超えています".into()
+                }
+                Err(reason) => reason,
+            };
+            skipped.push(LegacyAlcSkipped { folder, date: date.clone(), reason });
         }
     }
-    if !found {
-        return Err("指定のフォルダに tdata も tdata_old もありません".into());
+    if !found && files.is_empty() && skipped.is_empty() {
+        return Err("指定のフォルダに tdata も tdata_old も、日付のファイルもありません".into());
     }
     Ok((files, skipped))
 }
@@ -121,7 +147,6 @@ fn today() -> Date {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     /// テスト 1 本ごとのフォルダ (終わったら消す)
     struct Dir(PathBuf);
@@ -192,8 +217,10 @@ mod tests {
     #[test]
     fn one_folder_is_enough_but_none_is_an_error() {
         let d = Dir::new("missing");
-        assert!(read(&d.0, TODAY).is_err());
-        assert!(read(&d.0.join("nothing"), TODAY).is_err());
+        assert_eq!(read(&d.0, TODAY).unwrap_err(), "指定のフォルダに tdata も tdata_old も、日付のファイルもありません");
+        assert_eq!(read(&d.0.join("nothing"), TODAY).unwrap_err(), "指定のフォルダが見つかりません");
+        d.put("file", b"x");
+        assert_eq!(read(&d.0.join("file"), TODAY).unwrap_err(), "指定のフォルダが見つかりません");
         assert!(read(Path::new("tdata"), TODAY).is_err(), "相対パスは受けない");
         fs::create_dir(d.0.join("tdata_old")).unwrap();
         assert_eq!(read(&d.0, TODAY).unwrap(), (vec![], vec![]));
@@ -205,9 +232,80 @@ mod tests {
         for name in ["20260303.txt", "20260303.dat.bak", "a20260303.dat", "2026033.dat", "sub/20260303.dat"] {
             d.put(&format!("tdata/{name}"), b"x");
         }
-        d.put("20260303.dat", b"x");
+        d.put("a20260303.dat", b"x");
         d.put("other/20260303.dat", b"x");
         assert_eq!(read(&d.0, TODAY).unwrap(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn reads_files_directly_under_the_folder() {
+        let d = Dir::new("flat");
+        // 7 日より前だけなら、読むものが無いのと同じ
+        d.put("20260224.dat", b"x");
+        assert!(read(&d.0, TODAY).is_err());
+        d.put("20260303.dat", b"flat");
+        d.put("20260225.dat", b"x");
+        d.put("20260304.dat", b"x");
+        d.put("20260302.dat", &vec![b'a'; MAX_BYTES as usize + 1]);
+        let (files, skipped) = read(&d.0, TODAY).unwrap();
+        assert_eq!(names(&files), [(".", "20260303"), (".", "20260225")]);
+        assert_eq!(STANDARD.decode(&files[0].data).unwrap(), b"flat");
+        assert_eq!((skipped.len(), skipped[0].folder, skipped[0].date.as_str()), (1, ".", "20260302"));
+        // tdata と両方在れば両方
+        d.put("tdata/20260303.dat", b"x");
+        assert_eq!(names(&read(&d.0, TODAY).unwrap().0), [("tdata", "20260303"), (".", "20260303"), (".", "20260225")]);
+    }
+
+    #[test]
+    fn reads_dat_and_datr_but_not_backups() {
+        let d = Dir::new("datr");
+        for name in ["20260303.bak", "20260302.bakr"] {
+            d.put(name, b"x");
+        }
+        assert!(read(&d.0, TODAY).is_err(), "控えだけなら無いのと同じ");
+        d.put("20260303.dat", b"today");
+        d.put("20260302.dat", b"dat");
+        d.put("20260302.datr", b"datr");
+        d.put("20260301.datr", b"old");
+        let (files, skipped) = read(&d.0, TODAY).unwrap();
+        let got: Vec<_> = files.iter().map(|f| (f.folder, f.date.as_str(), STANDARD.decode(&f.data).unwrap())).collect();
+        assert_eq!(
+            got,
+            [
+                (".", "20260303", b"today".to_vec()),
+                (".", "20260302", b"dat".to_vec()),
+                (".", "20260302", b"datr".to_vec()),
+                (".", "20260301", b"old".to_vec()),
+            ]
+        );
+        assert!(skipped.is_empty());
+        // .datr は直下だけ
+        d.put("tdata/20260303.datr", b"x");
+        assert_eq!(read(&d.0, TODAY).unwrap().0.len(), 4);
+    }
+
+    #[test]
+    fn the_total_is_limited_and_newer_days_win() {
+        let d = Dir::new("full");
+        let mut day = TODAY;
+        for _ in 0..DAYS {
+            let date = format!("{:04}{:02}{:02}", day.0, day.1, day.2);
+            for path in [format!("tdata/{date}.dat"), format!("tdata_old/{date}.dat"), format!("{date}.dat"), format!("{date}.datr")] {
+                d.put(&path, &vec![0xff; MAX_BYTES as usize]);
+            }
+            day = previous_day(day);
+        }
+        // いちばん古い日に小さいものが在っても、上限に当たった後は入れない
+        d.put("20260225.datr", b"small");
+        let (files, skipped) = read(&d.0, TODAY).unwrap();
+        // 28 本のうち 21 本 = 新しい 5 日と、6 日目の 1 本
+        assert_eq!((files.len(), skipped.len()), (21, 7));
+        assert!(files[..20].iter().all(|f| f.date.as_str() >= "20260227"));
+        assert_eq!(names(&files[20..]), [("tdata", "20260226")]);
+        assert!(skipped.iter().all(|s| s.date.as_str() <= "20260226" && s.reason.contains("合計")));
+        let mut message = Vec::new();
+        crate::native::write(&mut message, &Out::LegacyAlcFiles { id: "0".repeat(36), files, skipped }).unwrap();
+        assert!(message.len() < 1024 * 1024, "{}", message.len());
     }
 
     #[cfg(unix)]
@@ -219,9 +317,10 @@ mod tests {
         fs::create_dir(d.0.join("tdata")).unwrap();
         std::os::unix::fs::symlink(out.0.join("20260303.dat"), d.0.join("tdata/20260303.dat")).unwrap();
         std::os::unix::fs::symlink(&out.0, d.0.join("tdata_old")).unwrap();
+        std::os::unix::fs::symlink(out.0.join("20260303.dat"), d.0.join("20260303.dat")).unwrap();
         let (files, skipped) = read(&d.0, TODAY).unwrap();
         assert!(files.is_empty());
-        assert_eq!((skipped.len(), skipped[0].folder), (1, "tdata"));
+        assert_eq!(skipped.iter().map(|s| s.folder).collect::<Vec<_>>(), ["tdata", "."]);
     }
 
     #[test]
