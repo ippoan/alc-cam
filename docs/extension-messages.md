@@ -16,7 +16,7 @@
 | `{ type: 'cam_idis', action, ... }` | `{ ok, ... }` / `{ ok: false, error }` | 0.5.9〜 |
 | `{ type: 'legacy_alc_read', dir }` | `{ ok: true, files, skipped }` / `{ ok: false, error }` | 0.5.18〜 |
 | `{ type: 'legacy_alc_pick', dir }` | `{ ok: true, dir }` / `{ ok: false, error }` | 0.5.20〜 |
-| `{ type: 'print_pdf', printer, pdf_base64, job_name, sides, fit }` | `{ ok: true }` / `{ ok: false, error }` | 0.5.22〜 (`sides` は 0.5.23〜、`fit` は 0.5.24〜) |
+| `{ type: 'print_pdf', printer, pdf_base64, job_name, sides, fit, protocol }` | `{ ok: true }` / `{ ok: false, error }` | 0.5.22〜 (`sides` は 0.5.23〜、`fit` は 0.5.24〜、`protocol` は 0.5.26〜) |
 
 0.4.1 までの拡張は `cam_status` / `cam_control` に `{ ok: false }` を返す。拡張が無い・止まっているときは
 callback で `chrome.runtime.lastError` が立つ (呼び手は「拡張が見つかりません」として扱う)。
@@ -149,7 +149,11 @@ Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
   0.5.22 の拡張は `sides` を読まずに片面 (プリンターの既定) で送る
 - `fit` (0.5.24〜) は用紙に合わせて縮小するか。端末ごとに管理画面で決めた値。`true` / `false`。省略可 (省略は `true`)。
   boolean 以外は host を起動せずに `{ ok: false, error: 'invalid_fit' }`。0.5.23 以前の拡張は `fit` を読まずに縮小なし (プリンターの既定) で送る
-- プリンターが受けた (IPP の status が successful-ok 系) ら `{ ok: true }` (0.5.25〜 の host なら `{ ok: true, format }`。`format` は送った形式: プリンターが PDF を挙げていれば `'application/pdf'`、でなければ `'application/octet-stream (自動判別)'`)。繋がらない・断られた (`IPP status 0x….` 付き) は `{ ok: false, error }`。
+- `protocol` (0.5.26〜) は送り方。端末ごとに管理画面で決めた値。`'ipp'` (631 へ IPP。従来どおり) / `'lpr'` (同じ IP の 515 へ LPR (RFC 1179)。
+  IPP では受けても刷れない Canon iR-ADV の PDF ダイレクトプリント向け)。省略可 (省略は `'ipp'`)。それ以外は host を起動せずに
+  `{ ok: false, error: 'invalid_protocol' }`。`printer` は `'lpr'` でも `a.b.c.d:631` の形のまま (host が同じ IP の 515 へ送る)。
+  `'lpr'` では `sides`・`fit` は送れない (プリンターの既定のまま)。0.5.25 以前の拡張は `protocol` を読まずに IPP で送る
+- プリンターが受けた (IPP の status が successful-ok 系) ら `{ ok: true }` (0.5.25〜 の host なら `{ ok: true, format }`。`format` は送った形式: プリンターが PDF を挙げていれば `'application/pdf'`、でなければ `'application/octet-stream (自動判別)'`、LPR (0.5.26〜) は `'LPR (application/pdf)'`)。繋がらない・断られた (`IPP status 0x….` / `LPR ack 0x..` 付き) は `{ ok: false, error }`。
   120 秒答えが無ければ `{ ok: false, error }`
 - 頼んだ画面のタブが閉じても送り終えるまで待つ (途中で切るとプリンターに半端な PDF が残る)
 - 0.5.21 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.21 までの host は `{ ok: false, error: '…host を更新してください' }`

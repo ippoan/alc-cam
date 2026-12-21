@@ -28,7 +28,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `pointer` | `viewer_id`, `pointer` (`{t, x, y}`) | 拠点 PC の画面共有を見ている管理者のマウス (0.5.2〜)。拡張の `cam_pointer` から。この PC の本物のカーソルを動かし、click で左クリックする (0.5.3〜。下の「画面共有のマウス」)。カメラの host が無ければ拡張がこれだけのために起動する (`config` は送らない) |
 | `idis_list` / `idis_list_day` / `idis_fetch` / `idis_cancel` | `id` ほか | IDIS の NVR の録画 (0.5.8〜)。下の「IDIS の NVR の録画」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `legacy_alc_read` / `legacy_alc_pick` | `id`, `dir` | 旧アルコール検知機の記録を読む (0.5.18〜)・そのフォルダを選ぶ窓を出す (0.5.20〜)。下の「旧アルコール検知機の記録」。拡張はこれだけのために host を起動する (`config` は送らない) |
-| `print_pdf` | `id`, `printer`, `pdf_base64`, `job_name`, `sides` (0.5.23〜), `fit` (0.5.24〜) | PDF をプリンターへ IPP で送る (0.5.22〜)。下の「印刷」。拡張はこれだけのために host を起動する (`config` は送らない) |
+| `print_pdf` | `id`, `printer`, `pdf_base64`, `job_name`, `sides` (0.5.23〜), `fit` (0.5.24〜), `protocol` (0.5.26〜) | PDF をプリンターへ IPP (0.5.26〜 は LPR も) で送る (0.5.22〜)。下の「印刷」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `update_check` | `chrome` (Chrome の版の頭の数、0.5.21〜。分からなければ無し) | 6 時間ごととパネルの「今すぐ確認」。配信中は動いている host へ。host が動いていなければ (停止・待機・担当カメラ待ち) 拡張はこれだけのために起動し (`config` は送らない = RTSP は張らない)、`update` の答えが来たら切る |
 
 知らない `viewer_id` の `sdp_answer` / `ice_candidate` は無視して `log` を返す。上限を超える `start` は断って `peer` (`closed: true`) を返す (0.4.6 までは `log`)。
@@ -368,8 +368,8 @@ host は次の設定ファイルを使う: exe の隣の `idis.json`
 
 | 向き | type | 中身 |
 |---|---|---|
-| 拡張 → host | `print_pdf` | `id`, `printer` (`a.b.c.d` か `a.b.c.d:631`), `pdf_base64`, `job_name`, `sides` (0.5.23〜。`one-sided` / `two-sided-long-edge` / `two-sided-short-edge`。無ければ `one-sided`)、`fit` (0.5.24〜。boolean。無ければ `true`) |
-| host → 拡張 | `print_done` | `id`, `format` (0.5.25〜。送った document-format: `application/pdf` か `application/octet-stream (自動判別)`) |
+| 拡張 → host | `print_pdf` | `id`, `printer` (`a.b.c.d` か `a.b.c.d:631`), `pdf_base64`, `job_name`, `sides` (0.5.23〜。`one-sided` / `two-sided-long-edge` / `two-sided-short-edge`。無ければ `one-sided`)、`fit` (0.5.24〜。boolean。無ければ `true`)、`protocol` (0.5.26〜。`ipp` / `lpr`。無ければ `ipp`。知らない値のメッセージは読めない) |
+| host → 拡張 | `print_done` | `id`, `format` (0.5.25〜。送った document-format: `application/pdf` か `application/octet-stream (自動判別)`。LPR (0.5.26〜) は `LPR (application/pdf)`) |
 | host → 拡張 | `print_error` | `id`, `message` |
 
 - `printer` は拡張と同じ規則で確かめ直す (IPv4 のプライベート範囲・port は 631 だけ・ホスト名は不可)。違えば送らずに `print_error`
@@ -385,6 +385,15 @@ host は次の設定ファイルを使う: exe の隣の `idis.json`
 - `document-format` (0.5.25〜): Print-Job の前に同じ URL へ Get-Printer-Attributes (0x000B、`requested-attributes` = `document-format-supported`、10 秒まで) を送り、`application/pdf` があれば `application/pdf`、無い・聞けなければ `application/octet-stream` (自動判別。0.5.24 までは常にこれで、PDF と見分けず白紙を出す機種があった)。使った形式は `print_done` の `format` と `print_error` の `message` の末尾「(形式: …)」に出す
 - HTTP 200 で IPP の status-code が 0x0000〜0x00FF (successful-ok 系) なら `print_done`、それ以外は status を付けて `print_error`。
   答えは 100 秒まで待つ。redirect は辿らない
+- LPR (0.5.26〜、`protocol` = `lpr`): Get-Printer-Attributes も `sides`・`fit` も使わず、`printer` と同じ IP の **515** へ TCP で
+  LPR (RFC 1179) の 1 ジョブを送る (std の `TcpStream` だけ。繋ぐまで 10 秒、各段の読み書きは 100 秒まで):
+  `\x02lp\n` (receive job、キュー `lp`) → ack → `\x02<len> cfA<job#3 桁>alc-cam\n` → ack → control file
+  (`Halc-cam` / `Palc-cam` / `J<job_name>` / `ldfA<job#>alc-cam` (無加工で印字) / `UdfA<job#>alc-cam` / `N<job_name>`。各行 `\n`、
+  `job_name` は制御文字を除いて 99 バイトまで・空なら alc-cam。バナー (`L`) は付けない) + `\x00` → ack →
+  `\x03<PDF のバイト数> dfA<job#>alc-cam\n` → ack → PDF + `\x00` → ack。job# は時刻から作る 000〜999。
+  ack (1 バイト) が 0 以外・答えの前に切れたら、どの段で何が返ったか (`LPR ack 0x..`) を付けて `print_error`。成功の `format` は `LPR (application/pdf)`。
+  キュー名 `lp` は Canon のマニュアル (LPD/RAW での接続) にある LPD のキュー名 LP / SPOOL / DIRECT のうち、本体のスプールの設定に従うもの。
+  送り元の port は RFC の 721〜731 に縛らない (OS が選ぶ)。片面両面・縮小はプリンターの既定のまま
 - 送るのは別スレッド (配信中の host でも映像を止めない)。PDF の中身はログにも文言にも出さない
 
 ## 録画の再生 (データチャネル `ptz` の `type: "rec"`、0.5.11〜。`host/src/rec.rs`)
