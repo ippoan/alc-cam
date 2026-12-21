@@ -14,6 +14,23 @@ export const MINE_PATH = '/device-data-proxy/api/cam-clips/cameras/mine';
 /** 送り主が点呼の PWA か (externally_connectable の上に、origin でも確かめる) */
 export const fromPwa = (sender) => sender?.origin === PWA_ORIGIN;
 
+/**
+ * 印刷の宛先 ({type:'print_pdf', printer}) を検める。auth-worker の保存時・host (host/src/print.rs) と同じ規則:
+ * IPv4 のプライベート範囲 (10/8・172.16/12・192.168/16) の `a.b.c.d` か `a.b.c.d:631` (port は 631 だけ)。ホスト名は不可。
+ * 正しければ `a.b.c.d:631`、違えば null
+ */
+export function printerAddr(printer) {
+  if (typeof printer !== 'string') return null;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::631)?$/.exec(printer);
+  if (!m) return null;
+  const o = m.slice(1);
+  // 0 で始まる 2 桁以上 (8 進と紛らわしい) は host と同じく受けない
+  if (o.some((x) => (x.length > 1 && x[0] === '0') || Number(x) > 255)) return null;
+  const [a, b] = o.map(Number);
+  if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return `${o.join('.')}:631`;
+  return null;
+}
+
 /** 点呼の画面から送れる操作 ({type:'cam_control', action}) */
 export const CONTROL_ACTIONS = ['stop', 'start', 'update_check', 'refetch'];
 

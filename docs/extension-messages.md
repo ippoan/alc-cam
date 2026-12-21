@@ -16,6 +16,7 @@
 | `{ type: 'cam_idis', action, ... }` | `{ ok, ... }` / `{ ok: false, error }` | 0.5.9〜 |
 | `{ type: 'legacy_alc_read', dir }` | `{ ok: true, files, skipped }` / `{ ok: false, error }` | 0.5.18〜 |
 | `{ type: 'legacy_alc_pick', dir }` | `{ ok: true, dir }` / `{ ok: false, error }` | 0.5.20〜 |
+| `{ type: 'print_pdf', printer, pdf_base64, job_name }` | `{ ok: true }` / `{ ok: false, error }` | 0.5.22〜 |
 
 0.4.1 までの拡張は `cam_status` / `cam_control` に `{ ok: false }` を返す。拡張が無い・止まっているときは
 callback で `chrome.runtime.lastError` が立つ (呼び手は「拡張が見つかりません」として扱う)。
@@ -133,3 +134,18 @@ Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
   5 分を超えた service worker を止めるため
 - 頼んだ画面のタブが閉じたら窓も閉じる (画面の読み込み直しでは閉じない)
 - 0.5.19 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.19 までの host は `{ ok: false, error: '…host を更新してください' }`
+
+## `print_pdf` (0.5.22〜)
+
+点呼の画面の「印刷」(Refs ippoan/alc-app#1191)。PDF をこの端末に紐づいたプリンターへ IPP (Print-Job) でそのまま送る (ラスタ化はしない)。
+拡張はこのためだけに host を 1 回起動し、答えが来たら切る。PDF はどこにも保存しない。
+
+- `printer` は IPv4 のプライベート範囲 (10/8・172.16/12・192.168/16) の `a.b.c.d` か `a.b.c.d:631`。port は 631 だけ (省略時 631)、
+  ホスト名は不可 (auth-worker の保存時・拡張・host の 3 か所で同じ規則)。違えば host を起動せずに `{ ok: false, error: 'invalid_printer' }`
+- `pdf_base64` は PDF の標準 base64 (空でない文字列・32MB 弱まで。違えば `invalid_pdf`)。host は先頭が `%PDF` でなければ送らない
+- `job_name` はプリンターの待ち行列に出る名前 (200 文字まで・省略可。違えば `invalid_job_name`)
+- プリンターが受けた (IPP の status が successful-ok 系) ら `{ ok: true }`。繋がらない・断られた (`IPP status 0x….` 付き) は `{ ok: false, error }`。
+  120 秒答えが無ければ `{ ok: false, error }`
+- 頼んだ画面のタブが閉じても送り終えるまで待つ (途中で切るとプリンターに半端な PDF が残る)
+- 0.5.21 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.21 までの host は `{ ok: false, error: '…host を更新してください' }`
+  (1MB を超える PDF は古い host が読まずに終わるので `{ ok: false, error: 'host に繋がりません: …' }`)
