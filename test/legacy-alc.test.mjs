@@ -252,6 +252,13 @@ test('印刷: 宛先を 631 付きにして host に 1 通送り、受けたら�
   assert.equal(ports.length, 1);
 });
 
+test('印刷: host が print_done に付けた format (0.5.25〜) をそのまま画面へ返す', async () => {
+  const answer = ask({ type: 'print_pdf', printer: '192.168.1.20', pdf_base64: PDF });
+  await tick();
+  ports[0].onMessage.emit({ type: 'print_done', id: ports[0].sent[0].id, format: 'application/pdf' });
+  assert.deepEqual(await answer, { ok: true, format: 'application/pdf' });
+});
+
 test('印刷: プリンターの失敗をそのまま返す・画面が閉じても待つ', async () => {
   const answer = ask({ type: 'print_pdf', printer: '10.0.0.5:631', pdf_base64: PDF });
   await tick();

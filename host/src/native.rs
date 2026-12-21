@@ -230,8 +230,9 @@ pub enum Out {
     LegacyAlcError { id: String, message: String },
     /// `legacy_alc_pick` の答え。取り消しは `dir: null`
     LegacyAlcPicked { id: String, dir: Option<String> },
-    /// `print_pdf` の答え: プリンターが受けた (IPP の successful-ok 系)
-    PrintDone { id: String },
+    /// `print_pdf` の答え: プリンターが受けた (IPP の successful-ok 系)。`format` は送った document-format (0.5.25〜。
+    /// `application/pdf` か `application/octet-stream (自動判別)`)
+    PrintDone { id: String, format: String },
     PrintError { id: String, message: String },
 }
 
@@ -405,8 +406,8 @@ mod tests {
         assert_eq!(&out[4..], br#"{"type":"legacy_alc_picked","id":"q2","dir":null}"#);
 
         let mut out = Vec::new();
-        write(&mut out, &Out::PrintDone { id: "p1".into() }).unwrap();
-        assert_eq!(&out[4..], br#"{"type":"print_done","id":"p1"}"#);
+        write(&mut out, &Out::PrintDone { id: "p1".into(), format: "application/pdf".into() }).unwrap();
+        assert_eq!(&out[4..], br#"{"type":"print_done","id":"p1","format":"application/pdf"}"#);
 
         let mut out = Vec::new();
         write(&mut out, &Out::PrintError { id: "p1".into(), message: "x".into() }).unwrap();
