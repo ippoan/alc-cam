@@ -49,6 +49,7 @@
 //
 // 印刷 (0.5.22〜): 点呼の画面が {type:'print_pdf', printer, pdf_base64, job_name, sides (0.5.23〜), fit (0.5.24〜), protocol (0.5.26〜)} で頼む。宛先 (LAN のプリンター) を検めてから、
 // このためだけに host を起動して PDF を IPP (か LPR) でプリンターへ送らせる。docs/extension-messages.md
+// 機種名 (0.5.27〜): {type:'printer_info', printer} で、host にプリンターの機種名と扱える形式を IPP で聞かせる。docs/extension-messages.md
 //
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
 // 配信中なら動いている host へ、そうでなければ (停止・待機・担当カメラ待ち) 確認のためだけに起動し、答えが来たら切る。
@@ -756,6 +757,25 @@ async function printPdf(msg) {
   );
 }
 
+// host は機種名の答えを 10 秒まで待つ
+const PRINTER_INFO_TIMEOUT_MS = 15_000;
+
+/** プリンターの機種名と扱える形式を聞く (0.5.27〜)。宛先が違えば host を起動しない。繋がらない・分からないときも ok で model: null・formats: [] */
+async function printerInfo(msg, tabId) {
+  const printer = printerAddr(msg.printer);
+  if (!printer) return { ok: false, error: 'invalid_printer' };
+  return askHost(
+    { type: 'printer_info', printer },
+    (m) =>
+      m.type === 'printer_info' && {
+        ok: true,
+        model: typeof m.model === 'string' ? m.model : null,
+        formats: Array.isArray(m.formats) ? m.formats.filter((f) => typeof f === 'string') : [],
+      },
+    { timeoutMs: PRINTER_INFO_TIMEOUT_MS, timeoutError: 'プリンターの機種名を聞けませんでした (host から答えがありません)', tabId },
+  );
+}
+
 async function onExternal(msg, sender) {
   // 鍵 (parseTokenMessage が origin も確かめる)
   const t = parseTokenMessage(msg, sender);
@@ -772,6 +792,7 @@ async function onExternal(msg, sender) {
   if (msg?.type === 'legacy_alc_read') return readLegacyAlc(msg.dir, sender.tab?.id);
   if (msg?.type === 'legacy_alc_pick') return pickLegacyAlc(msg.dir, sender.tab?.id);
   if (msg?.type === 'print_pdf') return printPdf(msg);
+  if (msg?.type === 'printer_info') return printerInfo(msg, sender.tab?.id);
   if (msg?.type === 'cam_status') return { ok: true, status: await snapshot() };
   // IDIS の NVR の録画 (0.5.9〜。パネルの欄と同じ idisRequest)。Windows 7 (サイドパネルの無い Chrome) では使わない
   if (msg?.type === 'cam_idis') {

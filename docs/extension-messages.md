@@ -17,6 +17,7 @@
 | `{ type: 'legacy_alc_read', dir }` | `{ ok: true, files, skipped }` / `{ ok: false, error }` | 0.5.18〜 |
 | `{ type: 'legacy_alc_pick', dir }` | `{ ok: true, dir }` / `{ ok: false, error }` | 0.5.20〜 |
 | `{ type: 'print_pdf', printer, pdf_base64, job_name, sides, fit, protocol }` | `{ ok: true }` / `{ ok: false, error }` | 0.5.22〜 (`sides` は 0.5.23〜、`fit` は 0.5.24〜、`protocol` は 0.5.26〜) |
+| `{ type: 'printer_info', printer }` | `{ ok: true, model, formats }` / `{ ok: false, error }` | 0.5.27〜 |
 
 0.4.1 までの拡張は `cam_status` / `cam_control` に `{ ok: false }` を返す。拡張が無い・止まっているときは
 callback で `chrome.runtime.lastError` が立つ (呼び手は「拡張が見つかりません」として扱う)。
@@ -158,3 +159,15 @@ Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
 - 頼んだ画面のタブが閉じても送り終えるまで待つ (途中で切るとプリンターに半端な PDF が残る)
 - 0.5.21 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.21 までの host は `{ ok: false, error: '…host を更新してください' }`
   (1MB を超える PDF は古い host が読まずに終わるので `{ ok: false, error: 'host に繋がりません: …' }`)
+
+## `printer_info` (0.5.27〜)
+
+プリンターの機種名を聞く (Refs ippoan/alc-app#1191。機種ごとにテナント内で共有する印刷の設定を引くため)。拡張はこのためだけに host を
+1 回起動し、host が IPP の Get-Printer-Attributes で `printer-make-and-model` と `document-format-supported` を聞いて、答えが来たら切る。
+
+- `printer` は `print_pdf` と同じ規則。違えば host を起動せずに `{ ok: false, error: 'invalid_printer' }`
+- 答えは `{ ok: true, model, formats }`。`model` はプリンターの機種名 (例 `'Canon iR-ADV C3530'`)、`formats` はプリンターが挙げた
+  document-format の配列。**プリンターに繋がらない・答えが読めないときもエラーにせず** `{ ok: true, model: null, formats: [] }`
+  (画面は「機種が分からない」として扱う)。host が文字列でない値を返したら `model` は `null`、`formats` は文字列だけ残す
+- 15 秒答えが無ければ `{ ok: false, error }` (host はプリンターの答えを 10 秒まで待つ)。頼んだ画面のタブが閉じたら待たずに切る
+- 0.5.26 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.26 までの host は `{ ok: false, error: 'host が古いので使えません。host を更新してください' }`

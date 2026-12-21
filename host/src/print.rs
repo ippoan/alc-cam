@@ -7,6 +7,9 @@
 //! application/octet-stream (プリンター側の自動判別。PDF を広告しないプリンターでも自動判別では印字できる)。
 //! HTTP は自己更新と同じ ureq (平文の http、redirect は辿らない)。
 //!
+//! 機種名 (0.5.27〜、`printer_info`): 同じ Get-Printer-Attributes で `printer-make-and-model` も聞き、機種名と扱える形式を返す
+//! (alc-app が機種ごとの共有の設定を引くため)。繋がらない・答えが読めないときはエラーにせず「分からない」(機種名 null・形式は空) を返す。
+//!
 //! LPR (0.5.26〜、`protocol` = `lpr`): IPP では受けても刷れない機種 (Canon iR-ADV の PDF ダイレクトプリント) のため、同じ IP の
 //! 515 へ LPR (RFC 1179) で PDF をそのまま送る。キューは `lp` (Canon のマニュアルの LPD のキュー名 LP / SPOOL / DIRECT のうち、
 //! 本体のスプールの設定に従うもの)。片面両面・縮小は送れない (プリンターの既定のまま)。std の TcpStream だけで送る。
@@ -18,6 +21,15 @@ use std::time::Duration;
 use base64::Engine;
 
 use crate::native::{Out, Protocol, Sides};
+
+/// Get-Printer-Attributes の答えから読んだもの
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PrinterAttributes {
+    /// `printer-make-and-model` (0.5.27〜)。無い・空なら None
+    pub model: Option<String>,
+    /// `document-format-supported` の値 (並びはプリンターの答えのまま)
+    pub formats: Vec<String>,
+}
 
 /// IPP の port。宛先はこれだけ
 pub const IPP_PORT: u16 = 631;
@@ -97,7 +109,8 @@ fn sides_keyword(sides: Sides) -> &'static str {
     }
 }
 
-/// IPP/1.1 Get-Printer-Attributes (0x000B)。`requested-attributes` = `document-format-supported` だけを聞く (0.5.25〜)
+/// IPP/1.1 Get-Printer-Attributes (0x000B)。`requested-attributes` (1setOf keyword) = `document-format-supported` (0.5.25〜) と
+/// `printer-make-and-model` (0.5.27〜)。2 つ目の値は名前の長さ 0 (additional value)
 pub fn get_printer_attributes_request(ip: Ipv4Addr) -> Vec<u8> {
     let mut buf = vec![
         0x01, 0x01, // version 1.1
@@ -110,17 +123,36 @@ pub fn get_printer_attributes_request(ip: Ipv4Addr) -> Vec<u8> {
     push_attr(&mut buf, 0x45, "printer-uri", &format!("ipp://{ip}{IPP_PATH}"));
     push_attr(&mut buf, 0x42, "requesting-user-name", "alc-cam");
     push_attr(&mut buf, 0x44, "requested-attributes", "document-format-supported");
+    push_attr(&mut buf, 0x44, "", "printer-make-and-model");
     buf.push(0x03); // end-of-attributes-tag
     buf
 }
 
-/// Get-Printer-Attributes の答え (IPP の body) から `document-format-supported` の値を全部読む。
-/// status が successful-ok 系でない・形が崩れている (途中で切れている) ときは Err
-pub fn document_formats(body: &[u8]) -> Result<Vec<String>, String> {
+/// `printer-make-and-model` の値 1 つを文字列にする。0x41 textWithoutLanguage / 0x42 nameWithoutLanguage はそのまま、
+/// 0x35 textWithLanguage / 0x36 nameWithLanguage は先頭の言語タグ (長さ 2 バイト + 値) を剥がして本文 (長さ 2 バイト + 値) を取る。
+/// それ以外の tag (no-value 等)・形が崩れているものは None
+fn model_text(tag: u8, value: &[u8]) -> Option<String> {
+    let text = match tag {
+        0x41 | 0x42 => value,
+        0x35 | 0x36 => {
+            let (len, rest) = value.split_first_chunk::<2>()?;
+            let rest = rest.get(u16::from_be_bytes(*len) as usize..)?;
+            let (len, rest) = rest.split_first_chunk::<2>()?;
+            rest.get(..u16::from_be_bytes(*len) as usize)?
+        }
+        _ => return None,
+    };
+    let text = String::from_utf8_lossy(text).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Get-Printer-Attributes の答え (IPP の body) から `document-format-supported` の値を全部と、`printer-make-and-model` の
+/// 最初の値 (0.5.27〜) を読む。status が successful-ok 系でない・形が崩れている (途中で切れている) ときは Err
+pub fn printer_attributes(body: &[u8]) -> Result<PrinterAttributes, String> {
     response_status(200, body)?;
     let mut rest = body.get(8..).ok_or("プリンターの答えが短すぎます")?;
     let mut name = Vec::new();
-    let mut formats = Vec::new();
+    let mut attrs = PrinterAttributes::default();
     let take = |rest: &mut &[u8], n: usize| -> Result<Vec<u8>, String> {
         if rest.len() < n {
             return Err("プリンターの答えが途中で切れています".into());
@@ -132,7 +164,7 @@ pub fn document_formats(body: &[u8]) -> Result<Vec<String>, String> {
     loop {
         let tag = take(&mut rest, 1)?[0];
         match tag {
-            0x03 => return Ok(formats),        // end-of-attributes-tag
+            0x03 => return Ok(attrs),          // end-of-attributes-tag
             0x00..=0x0F => continue,           // 次の attribute group
             _ => {
                 let len = take(&mut rest, 2)?;
@@ -144,7 +176,9 @@ pub fn document_formats(body: &[u8]) -> Result<Vec<String>, String> {
                 let len = take(&mut rest, 2)?;
                 let value = take(&mut rest, u16::from_be_bytes([len[0], len[1]]) as usize)?;
                 if name == b"document-format-supported" {
-                    formats.push(String::from_utf8_lossy(&value).into_owned());
+                    attrs.formats.push(String::from_utf8_lossy(&value).into_owned());
+                } else if name == b"printer-make-and-model" && attrs.model.is_none() {
+                    attrs.model = model_text(tag, &value);
                 }
             }
         }
@@ -241,29 +275,45 @@ pub fn answer(id: String, printer: &str, pdf_base64: &str, job_name: &str, sides
             Err(message) => Out::PrintError { id, message: format!("{message} (形式: {FORMAT_LPR})") },
         };
     }
-    let format = choose_format(&probe_formats(ip));
+    let format = choose_format(&probe(SocketAddrV4::new(ip, IPP_PORT)).map(|a| a.formats));
     match send(ip, &print_job_body(ip, &pdf, job_name, sides, fit, format)) {
         Ok(()) => Out::PrintDone { id, format: format_label(format) },
         Err(message) => Out::PrintError { id, message: format!("{message} (形式: {})", format_label(format)) },
     }
 }
 
-/// Get-Printer-Attributes で document-format-supported を聞く (10 秒まで)
-fn probe_formats(ip: Ipv4Addr) -> Result<Vec<String>, String> {
-    let (http, body) = post(ip, &get_printer_attributes_request(ip), PROBE_TIMEOUT, MAX_PROBE_RESPONSE)?;
+/// `printer_info` (0.5.27〜) の答え (呼び手は別スレッド)。宛先が違えば `print_error` (プリンターには何も送らない)。
+/// 宛先が正しければ必ず `printer_info`: 繋がらない・答えが読めないときは機種名 null・形式は空
+pub fn info(id: String, printer: &str) -> Out {
+    match printer_addr(printer) {
+        Ok(ip) => info_at(id, SocketAddrV4::new(ip, IPP_PORT)),
+        Err(message) => Out::PrintError { id, message },
+    }
+}
+
+/// `info` の本体 (宛先の検査の後)。テストは 127.0.0.1 の偽物へ向ける
+fn info_at(id: String, addr: SocketAddrV4) -> Out {
+    let PrinterAttributes { model, formats } = probe(addr).unwrap_or_default();
+    Out::PrinterInfo { id, model, formats }
+}
+
+/// Get-Printer-Attributes で document-format-supported と printer-make-and-model を聞く (10 秒まで)
+fn probe(addr: SocketAddrV4) -> Result<PrinterAttributes, String> {
+    let (http, body) = post(addr, &get_printer_attributes_request(*addr.ip()), PROBE_TIMEOUT, MAX_PROBE_RESPONSE)?;
     if http != 200 {
         return Err(format!("プリンターが HTTP {http} を返しました"));
     }
-    document_formats(&body)
+    printer_attributes(&body)
 }
 
 fn send(ip: Ipv4Addr, body: &[u8]) -> Result<(), String> {
-    let (http, buf) = post(ip, body, TIMEOUT, MAX_RESPONSE)?;
+    let (http, buf) = post(SocketAddrV4::new(ip, IPP_PORT), body, TIMEOUT, MAX_RESPONSE)?;
     response_status(http, &buf)
 }
 
-/// IPP の要求を POST して HTTP の status と body (`limit` まで) を返す
-fn post(ip: Ipv4Addr, body: &[u8], timeout: Duration, limit: u64) -> Result<(u16, Vec<u8>), String> {
+/// IPP の要求を POST して HTTP の status と body (`limit` まで) を返す。`addr` は本番では `<ip>:631`
+fn post(addr: SocketAddrV4, body: &[u8], timeout: Duration, limit: u64) -> Result<(u16, Vec<u8>), String> {
+    let ip = addr.ip();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
@@ -271,7 +321,7 @@ fn post(ip: Ipv4Addr, body: &[u8], timeout: Duration, limit: u64) -> Result<(u16
         .user_agent(concat!("alc-cam-host/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
-    let url = format!("http://{ip}:{IPP_PORT}{IPP_PATH}");
+    let url = format!("http://{addr}{IPP_PATH}");
     let mut res = agent
         .post(&url)
         .header("Content-Type", "application/ipp")
@@ -447,16 +497,26 @@ mod tests {
         push_attr(&mut want, 0x45, "printer-uri", "ipp://192.168.1.20/ipp/print");
         push_attr(&mut want, 0x42, "requesting-user-name", "alc-cam");
         push_attr(&mut want, 0x44, "requested-attributes", "document-format-supported");
+        // 1setOf の 2 つ目は名前の長さ 0
+        want.extend_from_slice(&[0x44, 0, 0]);
+        want.extend_from_slice(&22u16.to_be_bytes());
+        want.extend_from_slice(b"printer-make-and-model");
         want.push(0x03);
         assert_eq!(&buf[9..], want.as_slice());
     }
 
     /// Get-Printer-Attributes の答えの組み立て (テスト用)。status 0x0000、printer-attributes に document-format-supported (1setOf)
     fn printer_response(formats: &[&str]) -> Vec<u8> {
+        printer_response_with(formats, &[])
+    }
+
+    /// `printer_response` の printer-attributes の先頭に `extra` (組み立て済みの属性) を入れたもの
+    fn printer_response_with(formats: &[&str], extra: &[u8]) -> Vec<u8> {
         let mut buf = vec![1, 1, 0, 0, 0, 0, 0, 1, 0x01];
         push_attr(&mut buf, 0x47, "attributes-charset", "utf-8");
         push_attr(&mut buf, 0x48, "attributes-natural-language", "en");
         buf.push(0x04); // printer-attributes-tag
+        buf.extend_from_slice(extra);
         push_attr(&mut buf, 0x44, "sides-supported", "one-sided");
         for (i, f) in formats.iter().enumerate() {
             // 2 つ目以降は名前が空 (additional value)
@@ -465,6 +525,10 @@ mod tests {
         push_attr(&mut buf, 0x49, "document-format-default", "application/pdf");
         buf.push(0x03);
         buf
+    }
+
+    fn document_formats(body: &[u8]) -> Result<Vec<String>, String> {
+        printer_attributes(body).map(|a| a.formats)
     }
 
     #[test]
@@ -493,6 +557,149 @@ mod tests {
         refused[2..4].copy_from_slice(&[0x04, 0x00]);
         assert!(document_formats(&refused).is_err());
         assert!(document_formats(&[]).is_err());
+    }
+
+    /// `*WithLanguage` (0x35 / 0x36) の値: 言語タグ (長さ + 値) と本文 (長さ + 値)
+    fn with_language(lang: &str, text: &str) -> Vec<u8> {
+        let mut v = (lang.len() as u16).to_be_bytes().to_vec();
+        v.extend_from_slice(lang.as_bytes());
+        v.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        v.extend_from_slice(text.as_bytes());
+        v
+    }
+
+    /// 値がバイト列の属性 1 個
+    fn push_raw(buf: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
+        buf.push(tag);
+        buf.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        buf.extend_from_slice(value);
+    }
+
+    #[test]
+    fn printer_attributes_reads_make_and_model() {
+        // 0x41 textWithoutLanguage / 0x42 nameWithoutLanguage はそのまま
+        for tag in [0x41, 0x42] {
+            let mut extra = Vec::new();
+            push_attr(&mut extra, tag, "printer-make-and-model", "Canon iR-ADV C3530");
+            let got = printer_attributes(&printer_response_with(&["application/pdf"], &extra)).unwrap();
+            assert_eq!(got, PrinterAttributes { model: Some("Canon iR-ADV C3530".into()), formats: vec!["application/pdf".into()] }, "{tag:#x}");
+        }
+        // 0x35 textWithLanguage / 0x36 nameWithLanguage は言語タグを剥がす
+        for tag in [0x35, 0x36] {
+            let mut extra = Vec::new();
+            push_raw(&mut extra, tag, "printer-make-and-model", &with_language("ja", "EPSON PX-M6011F"));
+            let got = printer_attributes(&printer_response_with(&[], &extra)).unwrap();
+            assert_eq!(got.model.as_deref(), Some("EPSON PX-M6011F"), "{tag:#x}");
+            assert!(got.formats.is_empty());
+        }
+        // 前後の空白は落とす・最初の値だけ (後ろの additional value は使わない)
+        let mut extra = Vec::new();
+        push_attr(&mut extra, 0x41, "printer-make-and-model", " Brother MFC-L8610CDW ");
+        push_attr(&mut extra, 0x41, "", "2 つ目");
+        let got = printer_attributes(&printer_response_with(&["image/urf"], &extra)).unwrap();
+        assert_eq!(got.model.as_deref(), Some("Brother MFC-L8610CDW"));
+        assert_eq!(got.formats, ["image/urf"]);
+    }
+
+    #[test]
+    fn printer_attributes_without_model() {
+        // 機種名が無い (requested-attributes を無視して返さない機種)
+        let got = printer_attributes(&printer_response(&["application/pdf"])).unwrap();
+        assert_eq!(got, PrinterAttributes { model: None, formats: vec!["application/pdf".into()] });
+        // 空・no-value (0x13)・崩れた WithLanguage は None (答え全体は読める)
+        let mut broken_lang = (10u16).to_be_bytes().to_vec();
+        broken_lang.extend_from_slice(b"ja");
+        for (tag, value) in [(0x41, Vec::new()), (0x41, b"  ".to_vec()), (0x13, Vec::new()), (0x35, broken_lang), (0x36, vec![0])] {
+            let mut extra = Vec::new();
+            push_raw(&mut extra, tag, "printer-make-and-model", &value);
+            let got = printer_attributes(&printer_response_with(&["application/pdf"], &extra)).unwrap();
+            assert_eq!(got.model, None, "{tag:#x} {value:?}");
+            assert_eq!(got.formats, ["application/pdf"]);
+        }
+        // 答えそのものが崩れていれば Err (printer_info では「分からない」になる)
+        let mut extra = Vec::new();
+        push_attr(&mut extra, 0x41, "printer-make-and-model", "X");
+        let ok = printer_response_with(&[], &extra);
+        assert!(printer_attributes(&ok[..ok.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn info_rejects_bad_printer_without_sending() {
+        for printer in ["8.8.8.8", "printer.local", "192.168.1.20:9100", ""] {
+            assert!(matches!(info("i1".into(), printer), Out::PrintError { id, .. } if id == "i1"), "{printer}");
+        }
+    }
+
+    #[test]
+    fn info_unreachable_is_unknown_not_error() {
+        // 閉じた port (繋がらない) は機種名 null・形式は空
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let got = info_at("i2".into(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        assert!(matches!(got, Out::PrinterInfo { ref id, model: None, ref formats } if id == "i2" && formats.is_empty()), "{got:?}");
+    }
+
+    /// 1 回だけ HTTP で `status` と `body` を返す偽のプリンター。受けた IPP の body を返す
+    fn fake_ipp(status: &'static str, body: Vec<u8>) -> (SocketAddrV4, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            // ヘッダの終わりまで読み、Content-Length の分だけ body を読む
+            let (head_end, len) = loop {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "要求の途中で切れた");
+                got.extend_from_slice(&buf[..n]);
+                if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&got[..i]).to_ascii_lowercase();
+                    let len = head.lines().find_map(|l| l.strip_prefix("content-length:")).map(|v| v.trim().parse::<usize>().unwrap()).unwrap();
+                    break (i + 4, len);
+                }
+            };
+            while got.len() < head_end + len {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "body の途中で切れた");
+                got.extend_from_slice(&buf[..n]);
+            }
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(&body).unwrap();
+            got[head_end..].to_vec()
+        });
+        (SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), handle)
+    }
+
+    #[test]
+    fn info_reads_model_and_formats_from_printer() {
+        let mut extra = Vec::new();
+        push_raw(&mut extra, 0x35, "printer-make-and-model", &with_language("en", "Canon iR-ADV C3530"));
+        let (addr, printer) = fake_ipp("200 OK", printer_response_with(&["application/octet-stream", "application/pdf"], &extra));
+        let got = info_at("i3".into(), addr);
+        assert_eq!(printer.join().unwrap(), get_printer_attributes_request(Ipv4Addr::LOCALHOST));
+        match got {
+            Out::PrinterInfo { id, model, formats } => {
+                assert_eq!(id, "i3");
+                assert_eq!(model.as_deref(), Some("Canon iR-ADV C3530"));
+                assert_eq!(formats, ["application/octet-stream", "application/pdf"]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn info_unreadable_answer_is_unknown() {
+        // HTTP 200 以外・IPP のエラー・崩れた body は、どれも機種名 null・形式は空
+        let mut refused = printer_response(&["application/pdf"]);
+        refused[2..4].copy_from_slice(&[0x04, 0x00]);
+        for (status, body) in [("404 Not Found", printer_response(&["application/pdf"])), ("200 OK", refused), ("200 OK", vec![1, 1, 0, 0, 0, 0, 0, 1, 0x01])] {
+            let (addr, printer) = fake_ipp(status, body);
+            let got = info_at("i4".into(), addr);
+            printer.join().unwrap();
+            assert!(matches!(got, Out::PrinterInfo { model: None, ref formats, .. } if formats.is_empty()), "{status} {got:?}");
+        }
     }
 
     #[test]

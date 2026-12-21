@@ -29,6 +29,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `idis_list` / `idis_list_day` / `idis_fetch` / `idis_cancel` | `id` ほか | IDIS の NVR の録画 (0.5.8〜)。下の「IDIS の NVR の録画」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `legacy_alc_read` / `legacy_alc_pick` | `id`, `dir` | 旧アルコール検知機の記録を読む (0.5.18〜)・そのフォルダを選ぶ窓を出す (0.5.20〜)。下の「旧アルコール検知機の記録」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `print_pdf` | `id`, `printer`, `pdf_base64`, `job_name`, `sides` (0.5.23〜), `fit` (0.5.24〜), `protocol` (0.5.26〜) | PDF をプリンターへ IPP (0.5.26〜 は LPR も) で送る (0.5.22〜)。下の「印刷」。拡張はこれだけのために host を起動する (`config` は送らない) |
+| `printer_info` | `id`, `printer` | プリンターの機種名と扱える形式を IPP で聞く (0.5.27〜)。下の「印刷」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `update_check` | `chrome` (Chrome の版の頭の数、0.5.21〜。分からなければ無し) | 6 時間ごととパネルの「今すぐ確認」。配信中は動いている host へ。host が動いていなければ (停止・待機・担当カメラ待ち) 拡張はこれだけのために起動し (`config` は送らない = RTSP は張らない)、`update` の答えが来たら切る |
 
 知らない `viewer_id` の `sdp_answer` / `ice_candidate` は無視して `log` を返す。上限を超える `start` は断って `peer` (`closed: true`) を返す (0.4.6 までは `log`)。
@@ -44,7 +45,8 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `log` | `message` | 診断用 |
 | `idis_days` / `idis_hours` / `idis_progress` / `idis_done` / `idis_error` | `id` ほか | IDIS の NVR の録画の答え (0.5.8〜)。下の「IDIS の NVR の録画」 |
 | `legacy_alc_files` / `legacy_alc_picked` / `legacy_alc_error` | `id` ほか | 旧アルコール検知機の記録の答え (0.5.18〜)。下の「旧アルコール検知機の記録」 |
-| `print_done` / `print_error` | `id` (`print_done` は `format` (0.5.25〜)、`print_error` は `message` も) | `print_pdf` の答え (0.5.22〜)。下の「印刷」 |
+| `print_done` / `print_error` | `id` (`print_done` は `format` (0.5.25〜)、`print_error` は `message` も) | `print_pdf` の答え (0.5.22〜)。下の「印刷」。`print_error` は `printer_info` の宛先が違うときにも返す (0.5.27〜) |
+| `printer_info` | `id`, `model` (文字列か null), `formats` (文字列の配列) | `printer_info` の答え (0.5.27〜)。下の「印刷」 |
 | `restart` | `message` | (0.4.6〜) 自己更新で exe を入れ替えたので、見る人が居ない今のうちに TEARDOWN して終わる。拡張は待たずに起動し直す (古い拡張は知らない type を捨て、落ちたものとして 1 秒後に起動し直す) |
 | `update` | `state`, `current`, `latest`, `message`, `extension_deferred`, `extension_on_idle`, `extension_installed` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は見る人が居ないときに `restart` して新しい exe で起動し直す、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた。`extension_on_idle` (0.4.9〜): その拡張は host が見る人 0 人になった巡で自分から入れるので、拡張は 2 分後の確認し直しを予約しない (`false` か無い = 0.4.8 までの host。拡張は 2 分後に確認し直す)。`extension_installed` (0.4.9〜): この確認で拡張のフォルダを入れ替えたか、版はそのままで manifest をこの PC の Chrome に合わせて書き換えた (0.5.21〜。114 未満なら `sidePanel` の権限と `side_panel` を除き、114 以降なら戻す。違うときだけ)。拡張は見る人が居ても読み込み直す (host が見る人 0 人を確かめたか、見る側の強制) |
 
@@ -371,6 +373,8 @@ host は次の設定ファイルを使う: exe の隣の `idis.json`
 | 拡張 → host | `print_pdf` | `id`, `printer` (`a.b.c.d` か `a.b.c.d:631`), `pdf_base64`, `job_name`, `sides` (0.5.23〜。`one-sided` / `two-sided-long-edge` / `two-sided-short-edge`。無ければ `one-sided`)、`fit` (0.5.24〜。boolean。無ければ `true`)、`protocol` (0.5.26〜。`ipp` / `lpr`。無ければ `ipp`。知らない値のメッセージは読めない) |
 | host → 拡張 | `print_done` | `id`, `format` (0.5.25〜。送った document-format: `application/pdf` か `application/octet-stream (自動判別)`。LPR (0.5.26〜) は `LPR (application/pdf)`) |
 | host → 拡張 | `print_error` | `id`, `message` |
+| 拡張 → host | `printer_info` (0.5.27〜) | `id`, `printer` (`print_pdf` と同じ形) |
+| host → 拡張 | `printer_info` (0.5.27〜) | `id`, `model` (`printer-make-and-model`。分からなければ `null`), `formats` (`document-format-supported`。分からなければ `[]`) |
 
 - `printer` は拡張と同じ規則で確かめ直す (IPv4 のプライベート範囲・port は 631 だけ・ホスト名は不可)。違えば送らずに `print_error`
 - `pdf_base64` を解いて先頭が `%PDF` でなければ `print_error`
@@ -382,7 +386,8 @@ host は次の設定ファイルを使う: exe の隣の `idis.json`
   0.5.22 の host は `sides` を読まずに `sides` 無しで送る
   0.5.24〜 は受けた `fit` が `true` (無いときも `true`) なら `sides` の後ろに `print-scaling` = `fit` (keyword) を付ける (用紙に合わせて縮小)。
   `false` なら付けない (プリンターの既定のまま)。boolean でない `fit` のメッセージは読めない。`ipp-attribute-fidelity` は付けないので、対応しない機種は無視して従来どおり刷る
-- `document-format` (0.5.25〜): Print-Job の前に同じ URL へ Get-Printer-Attributes (0x000B、`requested-attributes` = `document-format-supported`、10 秒まで) を送り、`application/pdf` があれば `application/pdf`、無い・聞けなければ `application/octet-stream` (自動判別。0.5.24 までは常にこれで、PDF と見分けず白紙を出す機種があった)。使った形式は `print_done` の `format` と `print_error` の `message` の末尾「(形式: …)」に出す
+- `document-format` (0.5.25〜): Print-Job の前に同じ URL へ Get-Printer-Attributes (0x000B、`requested-attributes` = `document-format-supported`
+  (0.5.27〜 は 1setOf の 2 つ目 (名前の長さ 0) に `printer-make-and-model` も)、10 秒まで) を送り、`application/pdf` があれば `application/pdf`、無い・聞けなければ `application/octet-stream` (自動判別。0.5.24 までは常にこれで、PDF と見分けず白紙を出す機種があった)。使った形式は `print_done` の `format` と `print_error` の `message` の末尾「(形式: …)」に出す
 - HTTP 200 で IPP の status-code が 0x0000〜0x00FF (successful-ok 系) なら `print_done`、それ以外は status を付けて `print_error`。
   答えは 100 秒まで待つ。redirect は辿らない
 - LPR (0.5.26〜、`protocol` = `lpr`): Get-Printer-Attributes も `sides`・`fit` も使わず、`printer` と同じ IP の **515** へ TCP で
@@ -395,6 +400,13 @@ host は次の設定ファイルを使う: exe の隣の `idis.json`
   キュー名 `lp` は Canon のマニュアル (LPD/RAW での接続) にある LPD のキュー名 LP / SPOOL / DIRECT のうち、本体のスプールの設定に従うもの。
   送り元の port は RFC の 721〜731 に縛らない (OS が選ぶ)。片面両面・縮小はプリンターの既定のまま
 - 送るのは別スレッド (配信中の host でも映像を止めない)。PDF の中身はログにも文言にも出さない
+- 機種名 (0.5.27〜、`printer_info`): alc-app が機種ごとの共有の設定 (送り方・縮小・片面両面) を引くため。`printer` を `print_pdf` と同じ規則で
+  確かめ (違えば何も送らずに `print_error`)、上と同じ Get-Printer-Attributes (10 秒まで) を 1 回送る。答えの `printer-make-and-model` の
+  最初の値を `model` にする: textWithoutLanguage (0x41)・nameWithoutLanguage (0x42) はそのまま、textWithLanguage (0x35)・
+  nameWithLanguage (0x36) は先頭の言語タグ (長さ 2 バイト + 値) を剥がした本文。前後の空白は落とし、空・それ以外の tag (no-value 等)・崩れた値は `null`。
+  `formats` は `document-format-supported` の値をプリンターの答えの並びのまま。**繋がらない・HTTP 200 以外・IPP の status がエラー・答えが崩れている
+  ときもエラーにせず** `model: null`・`formats: []` の `printer_info` を返す (印刷はできるかもしれないので、分からないだけとして扱う)。
+  別スレッドで聞く (印刷と同じ)。`print_pdf` の動きと `print_done` の形は変わらない
 
 ## 録画の再生 (データチャネル `ptz` の `type: "rec"`、0.5.11〜。`host/src/rec.rs`)
 

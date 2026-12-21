@@ -1,4 +1,4 @@
-// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'})・印刷の口 ({type:'print_pdf'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
+// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'})・印刷の口 ({type:'print_pdf'}・{type:'printer_info'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
 //
 //   node --test test/legacy-alc.test.mjs      (npm install は要らない)
 //
@@ -363,5 +363,81 @@ test('印刷: PDF・job_name の形が違えば host を起動しない', async 
 
 test('印刷: alc の画面以外からは受けない', async () => {
   assert.deepEqual(await ask({ type: 'print_pdf', printer: '192.168.1.20', pdf_base64: PDF }, 'https://example.com'), { ok: false, error: 'origin' });
+  assert.equal(ports.length, 0);
+});
+
+// ---- プリンターの機種名 ({type:'printer_info'}、0.5.27〜) ----
+
+test('機種名: 宛先を 631 付きにして host に 1 通送り、機種名と形式を返して切る', async () => {
+  const answer = ask({ type: 'printer_info', printer: '192.168.1.20' });
+  await tick();
+  const [port] = ports;
+  const [{ id, ...sent }] = port.sent;
+  assert.deepEqual(sent, { type: 'printer_info', printer: '192.168.1.20:631' });
+  port.onMessage.emit({ type: 'printer_info', id: 'ほかの要求', model: 'x', formats: [] });
+  assert.equal(port.closed, 0);
+  port.onMessage.emit({ type: 'printer_info', id, model: 'Canon iR-ADV C3530', formats: ['application/octet-stream', 'application/pdf'] });
+  assert.deepEqual(await answer, { ok: true, model: 'Canon iR-ADV C3530', formats: ['application/octet-stream', 'application/pdf'] });
+  assert.equal(port.closed, 1);
+  assert.equal(ports.length, 1);
+});
+
+test('機種名: 分からない (null・空) はそのまま ok で返し、崩れた値は null・空にする', async () => {
+  for (const [model, formats, want] of [
+    [null, [], { ok: true, model: null, formats: [] }],
+    [undefined, undefined, { ok: true, model: null, formats: [] }],
+    [5, 'application/pdf', { ok: true, model: null, formats: [] }],
+    ['EPSON PX-M6011F', ['application/pdf', 3, null], { ok: true, model: 'EPSON PX-M6011F', formats: ['application/pdf'] }],
+  ]) {
+    ports = [];
+    const answer = ask({ type: 'printer_info', printer: '10.0.0.5:631' });
+    await tick();
+    ports[0].onMessage.emit({ type: 'printer_info', id: ports[0].sent[0].id, model, formats });
+    assert.deepEqual(await answer, want);
+  }
+});
+
+test('機種名: host の print_error はそのまま返す', async () => {
+  const answer = ask({ type: 'printer_info', printer: '192.168.1.20' });
+  await tick();
+  ports[0].onMessage.emit({ type: 'print_error', id: ports[0].sent[0].id, message: 'プリンターは LAN のアドレス (10/8・172.16/12・192.168/16) だけです' });
+  assert.deepEqual(await answer, { ok: false, error: 'プリンターは LAN のアドレス (10/8・172.16/12・192.168/16) だけです' });
+  assert.equal(ports[0].closed, 1);
+});
+
+test('機種名: 古い host (printer_info を知らず log を返す) には、待たずに更新を促す', async () => {
+  const answer = ask({ type: 'printer_info', printer: '192.168.1.20' });
+  await tick();
+  ports[0].onMessage.emit({ type: 'log', message: '読めないメッセージ: unknown variant `printer_info`' });
+  assert.deepEqual(await answer, { ok: false, error: 'host が古いので使えません。host を更新してください' });
+});
+
+test('機種名: 答えが 15 秒来なければ諦める', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let got;
+    const answer = ask({ type: 'printer_info', printer: '192.168.1.20' }).then((r) => (got = r));
+    await tick();
+    mock.timers.tick(14_999);
+    await tick();
+    assert.equal(got, undefined);
+    mock.timers.tick(1);
+    await answer;
+    assert.equal(got.ok, false);
+    assert.equal(ports[0].closed, 1);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('機種名: 宛先が違えば host を起動せず invalid_printer', async () => {
+  for (const printer of [undefined, '', 'printer.local', '8.8.8.8', '192.0.2.10:631', '192.168.1.20:9100', '172.32.0.1']) {
+    assert.deepEqual(await ask({ type: 'printer_info', printer }), { ok: false, error: 'invalid_printer' });
+  }
+  assert.equal(ports.length, 0);
+});
+
+test('機種名: alc の画面以外からは受けない', async () => {
+  assert.deepEqual(await ask({ type: 'printer_info', printer: '192.168.1.20' }, 'https://example.com'), { ok: false, error: 'origin' });
   assert.equal(ports.length, 0);
 });
