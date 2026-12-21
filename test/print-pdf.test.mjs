@@ -2,7 +2,7 @@
 //
 //   node --test test/print-pdf.test.mjs      (npm install は要らない)
 //
-// 拡張の口 ({type:'print_pdf'}) を通した振る舞いは test/legacy-alc.test.mjs (chrome の偽物がそこにある)。
+// 拡張の口 ({type:'print_pdf'}・{type:'printer_info'} (0.5.27〜)) を通した振る舞いは test/legacy-alc.test.mjs (chrome の偽物がそこにある)。
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';

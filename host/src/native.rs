@@ -116,6 +116,9 @@ pub enum In {
         #[serde(default)]
         protocol: Protocol,
     },
+    /// プリンターの機種名と扱える形式を IPP の Get-Printer-Attributes で聞く (0.5.27〜。`print`)。`printer` は `print_pdf` と同じ規則。
+    /// 答えは `printer_info` (繋がらない・読めないときも機種名 null・形式は空で返す) か、宛先が違えば `print_error`。config は要らない
+    PrinterInfo { id: String, printer: String },
 }
 
 fn default_true() -> bool {
@@ -246,6 +249,9 @@ pub enum Out {
     /// `application/pdf` か `application/octet-stream (自動判別)`)
     PrintDone { id: String, format: String },
     PrintError { id: String, message: String },
+    /// `printer_info` の答え (0.5.27〜)。`model` は `printer-make-and-model` (分からなければ null)、`formats` は
+    /// `document-format-supported` (分からなければ空)
+    PrinterInfo { id: String, model: Option<String>, formats: Vec<String> },
 }
 
 /// 1 通読む。stdin が閉じたら `Ok(None)` (= 拡張が閉じた。host は TEARDOWN して終わる)
@@ -307,6 +313,8 @@ mod tests {
         data.extend(frame(r#"{"type":"print_pdf","id":"p8","printer":"192.0.2.10","pdf_base64":"JVBERg==","protocol":"ipp"}"#));
         data.extend(frame(r#"{"type":"print_pdf","id":"p9","printer":"192.0.2.10","pdf_base64":"JVBERg==","protocol":"lpr"}"#));
         data.extend(frame(r#"{"type":"print_pdf","id":"p10","printer":"192.0.2.10","pdf_base64":"JVBERg==","protocol":"raw"}"#));
+        data.extend(frame(r#"{"type":"printer_info","id":"i1","printer":"192.0.2.10:631"}"#));
+        data.extend(frame(r#"{"type":"printer_info","id":"i2"}"#));
         data.extend(frame(r#"{"type":"nope"}"#));
         let mut r = data.as_slice();
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into(), name: String::new() })));
@@ -388,6 +396,9 @@ mod tests {
             );
         }
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
+        // printer_info (0.5.27〜): printer は必須
+        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::PrinterInfo { id: "i1".into(), printer: "192.0.2.10:631".into() })));
+        assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         // 知らない type
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert_eq!(read(&mut r).unwrap(), None);
@@ -446,5 +457,14 @@ mod tests {
         let mut out = Vec::new();
         write(&mut out, &Out::PrintError { id: "p1".into(), message: "x".into() }).unwrap();
         assert_eq!(&out[4..], br#"{"type":"print_error","id":"p1","message":"x"}"#);
+
+        let mut out = Vec::new();
+        let m = Out::PrinterInfo { id: "i1".into(), model: Some("Canon iR-ADV C3530".into()), formats: vec!["application/pdf".into()] };
+        write(&mut out, &m).unwrap();
+        assert_eq!(&out[4..], br#"{"type":"printer_info","id":"i1","model":"Canon iR-ADV C3530","formats":["application/pdf"]}"#);
+
+        let mut out = Vec::new();
+        write(&mut out, &Out::PrinterInfo { id: "i2".into(), model: None, formats: vec![] }).unwrap();
+        assert_eq!(&out[4..], br#"{"type":"printer_info","id":"i2","model":null,"formats":[]}"#);
     }
 }
