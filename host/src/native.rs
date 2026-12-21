@@ -109,7 +109,14 @@ pub enum In {
         /// 片面・両面 (長辺綴じ / 短辺綴じ) (0.5.23〜)。端末ごとに管理画面で決める。無い (0.5.22 の拡張) ときは片面
         #[serde(default)]
         sides: Sides,
+        /// 用紙に合わせて縮小する (IPP の `print-scaling` = `fit`、0.5.24〜)。端末ごとに管理画面で決める。無い (0.5.23 以前の拡張) ときは true
+        #[serde(default = "default_true")]
+        fit: bool,
     },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 印刷の片面・両面 (`print_pdf` の `sides`、0.5.23〜)。値は IPP の `sides` の keyword と同じ綴り
@@ -281,6 +288,9 @@ mod tests {
         data.extend(frame(r#"{"type":"print_pdf","id":"p2","printer":"192.0.2.10","pdf_base64":"JVBERg==","sides":"two-sided-short-edge"}"#));
         data.extend(frame(r#"{"type":"print_pdf","id":"p3","printer":"192.0.2.10","pdf_base64":"JVBERg==","sides":"two-sided-long-edge"}"#));
         data.extend(frame(r#"{"type":"print_pdf","id":"p4","printer":"192.0.2.10","pdf_base64":"JVBERg==","sides":"duplex"}"#));
+        data.extend(frame(r#"{"type":"print_pdf","id":"p5","printer":"192.0.2.10","pdf_base64":"JVBERg==","fit":true}"#));
+        data.extend(frame(r#"{"type":"print_pdf","id":"p6","printer":"192.0.2.10","pdf_base64":"JVBERg==","fit":false}"#));
+        data.extend(frame(r#"{"type":"print_pdf","id":"p7","printer":"192.0.2.10","pdf_base64":"JVBERg==","fit":"no"}"#));
         data.extend(frame(r#"{"type":"nope"}"#));
         let mut r = data.as_slice();
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into(), name: String::new() })));
@@ -317,16 +327,32 @@ mod tests {
                 printer: "192.0.2.10:631".into(),
                 pdf_base64: "JVBERg==".into(),
                 job_name: "日報".into(),
-                sides: Sides::OneSided
+                sides: Sides::OneSided,
+                fit: true
             }))
         );
         for (id, sides) in [("p2", Sides::TwoSidedShortEdge), ("p3", Sides::TwoSidedLongEdge)] {
             assert_eq!(
                 read(&mut r).unwrap(),
-                Some(Ok(In::PrintPdf { id: id.into(), printer: "192.0.2.10".into(), pdf_base64: "JVBERg==".into(), job_name: String::new(), sides }))
+                Some(Ok(In::PrintPdf { id: id.into(), printer: "192.0.2.10".into(), pdf_base64: "JVBERg==".into(), job_name: String::new(), sides, fit: true }))
             );
         }
         // 知らない sides は読めない (拡張が先に断る)
+        assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
+        for (id, fit) in [("p5", true), ("p6", false)] {
+            assert_eq!(
+                read(&mut r).unwrap(),
+                Some(Ok(In::PrintPdf {
+                    id: id.into(),
+                    printer: "192.0.2.10".into(),
+                    pdf_base64: "JVBERg==".into(),
+                    job_name: String::new(),
+                    sides: Sides::OneSided,
+                    fit
+                }))
+            );
+        }
+        // boolean でない fit は読めない (拡張が先に断る)
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert_eq!(read(&mut r).unwrap(), None);

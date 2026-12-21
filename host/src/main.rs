@@ -282,11 +282,11 @@ fn main() {
                 Err(message) => out(Out::LegacyAlcError { id, message }),
             },
             // 映像を止めないよう別スレッドで送る
-            Some(Ok(In::PrintPdf { id, printer, pdf_base64, job_name, sides })) => {
+            Some(Ok(In::PrintPdf { id, printer, pdf_base64, job_name, sides, fit })) => {
                 printing += 1;
                 let tx = print_tx.clone();
                 thread::spawn(move || {
-                    let _ = tx.send(print::answer(id, &printer, &pdf_base64, &job_name, sides));
+                    let _ = tx.send(print::answer(id, &printer, &pdf_base64, &job_name, sides, fit));
                 });
             }
         }
