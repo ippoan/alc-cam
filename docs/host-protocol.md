@@ -44,7 +44,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `log` | `message` | 診断用 |
 | `idis_days` / `idis_hours` / `idis_progress` / `idis_done` / `idis_error` | `id` ほか | IDIS の NVR の録画の答え (0.5.8〜)。下の「IDIS の NVR の録画」 |
 | `legacy_alc_files` / `legacy_alc_picked` / `legacy_alc_error` | `id` ほか | 旧アルコール検知機の記録の答え (0.5.18〜)。下の「旧アルコール検知機の記録」 |
-| `print_done` / `print_error` | `id` (`print_error` は `message` も) | `print_pdf` の答え (0.5.22〜)。下の「印刷」 |
+| `print_done` / `print_error` | `id` (`print_done` は `format` (0.5.25〜)、`print_error` は `message` も) | `print_pdf` の答え (0.5.22〜)。下の「印刷」 |
 | `restart` | `message` | (0.4.6〜) 自己更新で exe を入れ替えたので、見る人が居ない今のうちに TEARDOWN して終わる。拡張は待たずに起動し直す (古い拡張は知らない type を捨て、落ちたものとして 1 秒後に起動し直す) |
 | `update` | `state`, `current`, `latest`, `message`, `extension_deferred`, `extension_on_idle`, `extension_installed` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は見る人が居ないときに `restart` して新しい exe で起動し直す、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた。`extension_on_idle` (0.4.9〜): その拡張は host が見る人 0 人になった巡で自分から入れるので、拡張は 2 分後の確認し直しを予約しない (`false` か無い = 0.4.8 までの host。拡張は 2 分後に確認し直す)。`extension_installed` (0.4.9〜): この確認で拡張のフォルダを入れ替えたか、版はそのままで manifest をこの PC の Chrome に合わせて書き換えた (0.5.21〜。114 未満なら `sidePanel` の権限と `side_panel` を除き、114 以降なら戻す。違うときだけ)。拡張は見る人が居ても読み込み直す (host が見る人 0 人を確かめたか、見る側の強制) |
 
@@ -369,19 +369,20 @@ host は次の設定ファイルを使う: exe の隣の `idis.json`
 | 向き | type | 中身 |
 |---|---|---|
 | 拡張 → host | `print_pdf` | `id`, `printer` (`a.b.c.d` か `a.b.c.d:631`), `pdf_base64`, `job_name`, `sides` (0.5.23〜。`one-sided` / `two-sided-long-edge` / `two-sided-short-edge`。無ければ `one-sided`)、`fit` (0.5.24〜。boolean。無ければ `true`) |
-| host → 拡張 | `print_done` | `id` |
+| host → 拡張 | `print_done` | `id`, `format` (0.5.25〜。送った document-format: `application/pdf` か `application/octet-stream (自動判別)`) |
 | host → 拡張 | `print_error` | `id`, `message` |
 
 - `printer` は拡張と同じ規則で確かめ直す (IPv4 のプライベート範囲・port は 631 だけ・ホスト名は不可)。違えば送らずに `print_error`
 - `pdf_base64` を解いて先頭が `%PDF` でなければ `print_error`
 - IPP/1.1 の Print-Job (operation 0x0002) を `http://<ip>:631/ipp/print` へ POST (`Content-Type: application/ipp`)。operation attributes は
   `attributes-charset` utf-8・`attributes-natural-language` en・`printer-uri` `ipp://<ip>/ipp/print`・`requesting-user-name` alc-cam・
-  `job-name` (制御文字を除いて 255 バイトまで。空なら alc-cam)・`document-format` application/octet-stream (プリンター側の自動判別に任せる)。
+  `job-name` (制御文字を除いて 255 バイトまで。空なら alc-cam)・`document-format` (下)。
   形は ippoan/alc-app-s3 の `crates/hub-core/src/printer.rs` の移植。その後ろに job attributes (0.5.23〜) の `sides` (keyword) を必ず付ける:
   受けた `sides` の値そのまま (無ければ `one-sided`。プリンターの既定に任せない)。知らない値のメッセージは読めない (`log` の「読めないメッセージ」)。
   0.5.22 の host は `sides` を読まずに `sides` 無しで送る
   0.5.24〜 は受けた `fit` が `true` (無いときも `true`) なら `sides` の後ろに `print-scaling` = `fit` (keyword) を付ける (用紙に合わせて縮小)。
   `false` なら付けない (プリンターの既定のまま)。boolean でない `fit` のメッセージは読めない。`ipp-attribute-fidelity` は付けないので、対応しない機種は無視して従来どおり刷る
+- `document-format` (0.5.25〜): Print-Job の前に同じ URL へ Get-Printer-Attributes (0x000B、`requested-attributes` = `document-format-supported`、10 秒まで) を送り、`application/pdf` があれば `application/pdf`、無い・聞けなければ `application/octet-stream` (自動判別。0.5.24 までは常にこれで、PDF と見分けず白紙を出す機種があった)。使った形式は `print_done` の `format` と `print_error` の `message` の末尾「(形式: …)」に出す
 - HTTP 200 で IPP の status-code が 0x0000〜0x00FF (successful-ok 系) なら `print_done`、それ以外は status を付けて `print_error`。
   答えは 100 秒まで待つ。redirect は辿らない
 - 送るのは別スレッド (配信中の host でも映像を止めない)。PDF の中身はログにも文言にも出さない

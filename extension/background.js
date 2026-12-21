@@ -746,7 +746,8 @@ async function printPdf(msg) {
   if (typeof fit !== 'boolean') return { ok: false, error: 'invalid_fit' };
   return askHost(
     { type: 'print_pdf', printer, pdf_base64: pdf, job_name: jobName, sides, fit },
-    (m) => m.type === 'print_done' && { ok: true },
+    // format は host が送った document-format (0.5.25〜。それより前の host は付けない)
+    (m) => m.type === 'print_done' && { ok: true, ...(typeof m.format === 'string' ? { format: m.format } : {}) },
     { timeoutMs: PRINT_TIMEOUT_MS, timeoutError: 'プリンターから答えがありません' },
   );
 }
