@@ -9,9 +9,10 @@
 //!                   idis_list / idis_list_day / idis_fetch / idis_cancel   (IDIS の NVR の録画。`idis`。拡張がこれだけのために起動する)
 //!                   legacy_alc_read / legacy_alc_pick   (旧アルコール検知機のファイルを読む・フォルダを選ぶ窓を出す。`legacy_alc`・
 //!                   `legacy_pick`。拡張がこれだけのために起動する)
+//!                   print_pdf   (PDF をプリンターへ IPP で送る。`print`。拡張がこれだけのために起動する)
 //!   拡張 ◀─stdout── ready / sdp_offer / camera / peer / log / update / restart
 //!                   idis_days / idis_hours / idis_progress / idis_done / idis_error / legacy_alc_files / legacy_alc_picked /
-//!                   legacy_alc_error
+//!                   legacy_alc_error / print_done / print_error
 //!
 //! 首振りは映像と同じ PeerConnection のデータチャネル `ptz` で見る側から直接届き、カメラの管理画面 (HTTP) へ送る
 //! (`ptz`。拡張は関わらない)。
@@ -66,6 +67,7 @@ mod lock;
 mod native;
 mod peer;
 mod pointer;
+mod print;
 mod ptz;
 mod remote;
 mod stun;
@@ -162,6 +164,9 @@ fn main() {
     let mut idis: Option<idis::Idis> = None;
     // 旧検知機のフォルダを選ぶ窓 (開いている間だけ)
     let mut pick: Option<legacy_pick::Pick> = None;
+    // 印刷 (1 件ずつ別スレッド。送り終わるまで数十秒かかることがある)。送っている件数
+    let (print_tx, print_rx) = mpsc::channel::<Out>();
+    let mut printing = 0usize;
     // このカメラの録画の再生 (NVR のチャンネルのときだけ。config で決まる)
     let mut rec: Option<rec::Rec> = None;
 
@@ -175,7 +180,7 @@ fn main() {
             // ポインタが出ている間は、間引いた move と 3 秒の非表示を遅らせない
             (true, false) if pointer.is_active() => cam_pointer::MAX_RATE,
             // 録画の取り出し中は途中経過を遅らせない
-            (true, false) if pick.is_some() || idis.as_ref().is_some_and(|i| i.is_busy()) => IDLE_WAIT_BUSY,
+            (true, false) if pick.is_some() || printing > 0 || idis.as_ref().is_some_and(|i| i.is_busy()) => IDLE_WAIT_BUSY,
             (true, false) => IDLE_WAIT,
         };
         let msg = match rx.recv_timeout(wait) {
@@ -276,6 +281,18 @@ fn main() {
                 Ok(p) => pick = Some(p),
                 Err(message) => out(Out::LegacyAlcError { id, message }),
             },
+            // 映像を止めないよう別スレッドで送る
+            Some(Ok(In::PrintPdf { id, printer, pdf_base64, job_name })) => {
+                printing += 1;
+                let tx = print_tx.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(print::answer(id, &printer, &pdf_base64, &job_name));
+                });
+            }
+        }
+        while let Ok(m) = print_rx.try_recv() {
+            printing -= 1;
+            out(m);
         }
         if let Some(m) = pick.as_ref().and_then(|p| p.poll(Instant::now())) {
             pick = None;

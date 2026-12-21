@@ -6,8 +6,8 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Chrome が host へ送れる 1 通の上限は 4GB だが、ここで受けるのは設定と SDP だけ
-const MAX_IN: usize = 1024 * 1024;
+/// Chrome が host へ送れる 1 通の上限は 4GB。ここで受ける大きなものは印刷の PDF (`print_pdf`、base64) だけ
+const MAX_IN: usize = 32 * 1024 * 1024;
 
 /// 拡張 → host。`viewer_id` は cam-room の DO が見る人ごとに付ける。
 /// 無い (古い拡張・v1 の部屋) ときは "" = 見る人 1 人として扱う
@@ -97,6 +97,15 @@ pub enum In {
         id: String,
         #[serde(default)]
         dir: String,
+    },
+    /// PDF をプリンターへ IPP で送る (0.5.22〜。`print`)。`printer` は `a.b.c.d` か `a.b.c.d:631` (LAN のアドレスだけ)、
+    /// `pdf_base64` は PDF の標準 base64。答えは `print_done` か `print_error`。config は要らない (拡張がこのためだけに起動する)
+    PrintPdf {
+        id: String,
+        printer: String,
+        pdf_base64: String,
+        #[serde(default)]
+        job_name: String,
     },
 }
 
@@ -201,6 +210,9 @@ pub enum Out {
     LegacyAlcError { id: String, message: String },
     /// `legacy_alc_pick` の答え。取り消しは `dir: null`
     LegacyAlcPicked { id: String, dir: Option<String> },
+    /// `print_pdf` の答え: プリンターが受けた (IPP の successful-ok 系)
+    PrintDone { id: String },
+    PrintError { id: String, message: String },
 }
 
 /// 1 通読む。stdin が閉じたら `Ok(None)` (= 拡張が閉じた。host は TEARDOWN して終わる)
@@ -252,6 +264,7 @@ mod tests {
         data.extend(frame(r#"{"type":"idis_list","id":"l1","nvr":{"host":"nvr.local","user":"admin","password":"p"},"names":["構内１"]}"#));
         data.extend(frame(r#"{"type":"legacy_alc_read","id":"q1","dir":"C:\\検知機"}"#));
         data.extend(frame(r#"{"type":"legacy_alc_pick","id":"q2"}"#));
+        data.extend(frame(r#"{"type":"print_pdf","id":"p1","printer":"192.0.2.10:631","pdf_base64":"JVBERg==","job_name":"日報"}"#));
         data.extend(frame(r#"{"type":"nope"}"#));
         let mut r = data.as_slice();
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into(), name: String::new() })));
@@ -281,8 +294,19 @@ mod tests {
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::IdisList { id: "l1".into(), nvr: Some(nvr), names: vec!["構内１".into()] })));
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::LegacyAlcRead { id: "q1".into(), dir: r"C:\検知機".into() })));
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::LegacyAlcPick { id: "q2".into(), dir: String::new() })));
+        assert_eq!(
+            read(&mut r).unwrap(),
+            Some(Ok(In::PrintPdf { id: "p1".into(), printer: "192.0.2.10:631".into(), pdf_base64: "JVBERg==".into(), job_name: "日報".into() }))
+        );
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert_eq!(read(&mut r).unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_too_large() {
+        let mut data = ((MAX_IN + 1) as u32).to_ne_bytes().to_vec();
+        data.extend_from_slice(b"{}");
+        assert_eq!(read(&mut data.as_slice()).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -323,5 +347,13 @@ mod tests {
         let mut out = Vec::new();
         write(&mut out, &Out::LegacyAlcPicked { id: "q2".into(), dir: None }).unwrap();
         assert_eq!(&out[4..], br#"{"type":"legacy_alc_picked","id":"q2","dir":null}"#);
+
+        let mut out = Vec::new();
+        write(&mut out, &Out::PrintDone { id: "p1".into() }).unwrap();
+        assert_eq!(&out[4..], br#"{"type":"print_done","id":"p1"}"#);
+
+        let mut out = Vec::new();
+        write(&mut out, &Out::PrintError { id: "p1".into(), message: "x".into() }).unwrap();
+        assert_eq!(&out[4..], br#"{"type":"print_error","id":"p1","message":"x"}"#);
     }
 }

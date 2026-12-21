@@ -1,4 +1,4 @@
-// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
+// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'})・印刷の口 ({type:'print_pdf'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
 //
 //   node --test test/legacy-alc.test.mjs      (npm install は要らない)
 //
@@ -230,5 +230,75 @@ test('フォルダを選ぶ窓: dir の形が違えば host を起動しない',
 test('alc の画面以外からは受けない', async () => {
   assert.deepEqual(await ask({ type: 'legacy_alc_pick', dir: '' }, 'https://example.com'), { ok: false, error: 'origin' });
   assert.deepEqual(await ask({ type: 'legacy_alc_read', dir: 'C:\\x' }, 'https://example.com'), { ok: false, error: 'origin' });
+  assert.equal(ports.length, 0);
+});
+
+// ---- 印刷 ({type:'print_pdf'}) ----
+
+const PDF = 'JVBERi0xLjQK';
+
+test('印刷: 宛先を 631 付きにして host に 1 通送り、受けたら切る', async () => {
+  const answer = ask({ type: 'print_pdf', printer: '192.168.1.20', pdf_base64: PDF, job_name: '日報 1234' });
+  await tick();
+  const [port] = ports;
+  const [{ id, ...sent }] = port.sent;
+  assert.deepEqual(sent, { type: 'print_pdf', printer: '192.168.1.20:631', pdf_base64: PDF, job_name: '日報 1234' });
+  port.onMessage.emit({ type: 'ready', version: '0.5.22' });
+  port.onMessage.emit({ type: 'print_done', id: 'ほかの要求' });
+  assert.equal(port.closed, 0);
+  port.onMessage.emit({ type: 'print_done', id });
+  assert.deepEqual(await answer, { ok: true });
+  assert.equal(port.closed, 1);
+  assert.equal(ports.length, 1);
+});
+
+test('印刷: プリンターの失敗をそのまま返す・画面が閉じても待つ', async () => {
+  const answer = ask({ type: 'print_pdf', printer: '10.0.0.5:631', pdf_base64: PDF });
+  await tick();
+  assert.equal(ports[0].sent[0].job_name, '');
+  chrome.tabs.onRemoved.emit(7);
+  assert.equal(ports[0].closed, 0);
+  ports[0].onMessage.emit({ type: 'print_error', id: ports[0].sent[0].id, message: 'プリンターが断りました (IPP status 0x0400)' });
+  assert.deepEqual(await answer, { ok: false, error: 'プリンターが断りました (IPP status 0x0400)' });
+  assert.equal(ports[0].closed, 1);
+});
+
+test('印刷: 答えが 120 秒来なければ諦める', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let got;
+    const answer = ask({ type: 'print_pdf', printer: '192.168.1.20', pdf_base64: PDF }).then((r) => (got = r));
+    await tick();
+    mock.timers.tick(119_999);
+    await tick();
+    assert.equal(got, undefined);
+    mock.timers.tick(1);
+    await answer;
+    assert.equal(got.ok, false);
+    assert.equal(ports[0].closed, 1);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('印刷: 宛先が違えば host を起動せず invalid_printer', async () => {
+  for (const printer of [undefined, '', 'printer.local', '8.8.8.8', '192.0.2.10:631', '192.168.1.20:9100', '172.32.0.1']) {
+    assert.deepEqual(await ask({ type: 'print_pdf', printer, pdf_base64: PDF }), { ok: false, error: 'invalid_printer' });
+  }
+  assert.equal(ports.length, 0);
+});
+
+test('印刷: PDF・job_name の形が違えば host を起動しない', async () => {
+  for (const pdf_base64 of [undefined, '', 5]) {
+    assert.deepEqual(await ask({ type: 'print_pdf', printer: '192.168.1.20', pdf_base64 }), { ok: false, error: 'invalid_pdf' });
+  }
+  for (const job_name of [5, 'a'.repeat(201)]) {
+    assert.deepEqual(await ask({ type: 'print_pdf', printer: '192.168.1.20', pdf_base64: PDF, job_name }), { ok: false, error: 'invalid_job_name' });
+  }
+  assert.equal(ports.length, 0);
+});
+
+test('印刷: alc の画面以外からは受けない', async () => {
+  assert.deepEqual(await ask({ type: 'print_pdf', printer: '192.168.1.20', pdf_base64: PDF }, 'https://example.com'), { ok: false, error: 'origin' });
   assert.equal(ports.length, 0);
 });

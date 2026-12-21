@@ -47,6 +47,9 @@
 // 起動して直近 7 日分のファイルを読み、そのまま返す (画面が表にして、見ている別の PC へ返す)。Chrome 109・担当カメラの無い PC で使う。
 // そのフォルダは {type:'legacy_alc_pick'} (0.5.20〜) で、host が出す Windows の窓から選べる。docs/extension-messages.md
 //
+// 印刷 (0.5.22〜): 点呼の画面が {type:'print_pdf', printer, pdf_base64, job_name} で頼む。宛先 (LAN のプリンター) を検めてから、
+// このためだけに host を起動して PDF を IPP でプリンターへ送らせる。docs/extension-messages.md
+//
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
 // 配信中なら動いている host へ、そうでなければ (停止・待機・担当カメラ待ち) 確認のためだけに起動し、答えが来たら切る。
 // host は自分の exe と、この拡張のフォルダ (%LOCALAPPDATA%\alc-cam\extension、見る人が居ない時だけ) を Release の版に入れ替える。
@@ -56,7 +59,7 @@
 import { HOST_NAME, Host } from './lib/host.js';
 import { idisInit, idisRequest } from './lib/idis.js';
 import { CamRoom } from './lib/signaling.js';
-import { CONTROL_ACTIONS, fetchMine, fromPwa, parsePointerMessage, parseTokenMessage, redactRtsp, rtspUrl, tokenSub } from './lib/config.js';
+import { CONTROL_ACTIONS, fetchMine, fromPwa, parsePointerMessage, parseTokenMessage, printerAddr, redactRtsp, rtspUrl, tokenSub } from './lib/config.js';
 import { LEGACY_KEYS, LEGACY_PASSWORD_KEY, PASSWORDS_KEY, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
 
 const ALARM = 'alc-cam-watchdog';
@@ -692,7 +695,7 @@ function askHost(msg, parse, { timeoutMs, timeoutError, tabId }) {
       // 頼んだのはこの 1 通だけなので、読めないと言われたら要求を知らない古い host
       if (m.type === 'log' && m.message?.startsWith('読めないメッセージ')) fail('host が古いので使えません。host を更新してください');
       if (m.id !== id) return;
-      if (m.type === 'legacy_alc_error') return fail(m.message);
+      if (m.type === 'legacy_alc_error' || m.type === 'print_error') return fail(m.message);
       const r = parse(m);
       if (r) finish(r);
     });
@@ -721,6 +724,27 @@ async function pickLegacyAlc(dir = '', tabId) {
   );
 }
 
+// ---- 印刷 ------------------------------------------------------------------
+
+// host はプリンターの答えを 100 秒まで待つ
+const PRINT_TIMEOUT_MS = 120_000;
+// host が 1 通で受けるのは 32MB まで (host/src/native.rs の MAX_IN)。ほかの欄の分を残す
+const MAX_PDF_BASE64 = 32 * 1024 * 1024 - 64 * 1024;
+
+/** PDF をプリンターへ送る。宛先が違えば host を起動しない。画面が閉じても送り終えるまで待つ (途中で切るとプリンターに半端な PDF が残る) */
+async function printPdf(msg) {
+  const printer = printerAddr(msg.printer);
+  if (!printer) return { ok: false, error: 'invalid_printer' };
+  const { pdf_base64: pdf, job_name: jobName = '' } = msg;
+  if (typeof pdf !== 'string' || !pdf || pdf.length > MAX_PDF_BASE64) return { ok: false, error: 'invalid_pdf' };
+  if (typeof jobName !== 'string' || jobName.length > 200) return { ok: false, error: 'invalid_job_name' };
+  return askHost(
+    { type: 'print_pdf', printer, pdf_base64: pdf, job_name: jobName },
+    (m) => m.type === 'print_done' && { ok: true },
+    { timeoutMs: PRINT_TIMEOUT_MS, timeoutError: 'プリンターから答えがありません' },
+  );
+}
+
 async function onExternal(msg, sender) {
   // 鍵 (parseTokenMessage が origin も確かめる)
   const t = parseTokenMessage(msg, sender);
@@ -736,6 +760,7 @@ async function onExternal(msg, sender) {
   }
   if (msg?.type === 'legacy_alc_read') return readLegacyAlc(msg.dir, sender.tab?.id);
   if (msg?.type === 'legacy_alc_pick') return pickLegacyAlc(msg.dir, sender.tab?.id);
+  if (msg?.type === 'print_pdf') return printPdf(msg);
   if (msg?.type === 'cam_status') return { ok: true, status: await snapshot() };
   // IDIS の NVR の録画 (0.5.9〜。パネルの欄と同じ idisRequest)。Windows 7 (サイドパネルの無い Chrome) では使わない
   if (msg?.type === 'cam_idis') {
