@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use base64::Engine;
 
-use crate::native::Out;
+use crate::native::{Out, Sides};
 
 /// IPP の port。宛先はこれだけ
 pub const IPP_PORT: u16 = 631;
@@ -64,8 +64,17 @@ fn ipp_name(s: &str) -> String {
     }
 }
 
-/// IPP/1.1 Print-Job (0x0002) の operation attributes。この後ろに PDF を連結して POST の body にする
-pub fn print_job_header(ip: Ipv4Addr, job_name: &str) -> Vec<u8> {
+/// IPP の `sides` (job-template attribute、0.5.23〜) の keyword。片面も必ず明示する (プリンターの既定に任せない)
+fn sides_keyword(sides: Sides) -> &'static str {
+    match sides {
+        Sides::OneSided => "one-sided",
+        Sides::TwoSidedLongEdge => "two-sided-long-edge",
+        Sides::TwoSidedShortEdge => "two-sided-short-edge",
+    }
+}
+
+/// IPP/1.1 Print-Job (0x0002) の operation attributes と job attributes (`sides`)。この後ろに PDF を連結して POST の body にする
+pub fn print_job_header(ip: Ipv4Addr, job_name: &str, sides: Sides) -> Vec<u8> {
     let mut buf = vec![
         0x01, 0x01, // version 1.1
         0x00, 0x02, // operation: Print-Job
@@ -78,6 +87,8 @@ pub fn print_job_header(ip: Ipv4Addr, job_name: &str) -> Vec<u8> {
     push_attr(&mut buf, 0x42, "requesting-user-name", "alc-cam");
     push_attr(&mut buf, 0x42, "job-name", &ipp_name(job_name));
     push_attr(&mut buf, 0x49, "document-format", "application/octet-stream");
+    buf.push(0x02); // job-attributes-tag
+    push_attr(&mut buf, 0x44, "sides", sides_keyword(sides));
     buf.push(0x03); // end-of-attributes-tag
     buf
 }
@@ -99,20 +110,20 @@ pub fn response_status(http: u16, body: &[u8]) -> Result<(), String> {
 }
 
 /// 宛先と PDF を確かめて body (header + PDF) を作る
-pub fn request(printer: &str, pdf_base64: &str, job_name: &str) -> Result<(Ipv4Addr, Vec<u8>), String> {
+pub fn request(printer: &str, pdf_base64: &str, job_name: &str, sides: Sides) -> Result<(Ipv4Addr, Vec<u8>), String> {
     let ip = printer_addr(printer)?;
     let pdf = base64::engine::general_purpose::STANDARD.decode(pdf_base64.trim()).map_err(|_| "PDF の base64 が読めません".to_string())?;
     if !pdf.starts_with(b"%PDF") {
         return Err("PDF ではありません".into());
     }
-    let mut body = print_job_header(ip, job_name);
+    let mut body = print_job_header(ip, job_name, sides);
     body.extend_from_slice(&pdf);
     Ok((ip, body))
 }
 
 /// 送る (呼び手は別スレッド)。答えは `print_done` か `print_error`
-pub fn answer(id: String, printer: &str, pdf_base64: &str, job_name: &str) -> Out {
-    match request(printer, pdf_base64, job_name).and_then(|(ip, body)| send(ip, &body)) {
+pub fn answer(id: String, printer: &str, pdf_base64: &str, job_name: &str, sides: Sides) -> Out {
+    match request(printer, pdf_base64, job_name, sides).and_then(|(ip, body)| send(ip, &body)) {
         Ok(()) => Out::PrintDone { id },
         Err(message) => Out::PrintError { id, message },
     }
@@ -188,7 +199,7 @@ mod tests {
 
     #[test]
     fn header_layout() {
-        let buf = print_job_header(Ipv4Addr::new(192, 168, 1, 20), "日報 1234");
+        let buf = print_job_header(Ipv4Addr::new(192, 168, 1, 20), "日報 1234", Sides::OneSided);
         // version 1.1 / Print-Job / request-id 1 / operation-attributes-tag
         assert_eq!(&buf[..9], &[1, 1, 0, 2, 0, 0, 0, 1, 1]);
         assert_eq!(*buf.last().unwrap(), 0x03);
@@ -198,6 +209,23 @@ mod tests {
         push_attr(&mut want, 0x42, "job-name", "日報 1234");
         push_attr(&mut want, 0x49, "document-format", "application/octet-stream");
         assert!(buf.windows(want.len()).any(|w| w == want.as_slice()));
+    }
+
+    #[test]
+    fn header_has_sides_in_job_attributes() {
+        for (sides, value) in [
+            (Sides::OneSided, "one-sided"),
+            (Sides::TwoSidedLongEdge, "two-sided-long-edge"),
+            (Sides::TwoSidedShortEdge, "two-sided-short-edge"),
+        ] {
+            let buf = print_job_header(Ipv4Addr::new(192, 168, 1, 20), "x", sides);
+            // operation attributes の後に job-attributes-tag (0x02) → sides (keyword 0x44) → end-of-attributes-tag
+            let mut want = vec![0x02];
+            push_attr(&mut want, 0x44, "sides", value);
+            want.push(0x03);
+            assert!(buf.ends_with(&want), "{value}");
+            assert_eq!(buf.windows(5).filter(|w| *w == b"sides").count(), 1);
+        }
     }
 
     #[test]
@@ -232,20 +260,20 @@ mod tests {
     #[test]
     fn request_checks_printer_and_pdf() {
         let pdf = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4\nbody");
-        let (ip, body) = request("192.168.1.20:631", &pdf, "x").unwrap();
+        let (ip, body) = request("192.168.1.20:631", &pdf, "x", Sides::TwoSidedShortEdge).unwrap();
         assert_eq!(ip, Ipv4Addr::new(192, 168, 1, 20));
         assert!(body.ends_with(b"%PDF-1.4\nbody"));
-        assert!(body.starts_with(&print_job_header(ip, "x")));
+        assert!(body.starts_with(&print_job_header(ip, "x", Sides::TwoSidedShortEdge)));
 
-        assert!(request("printer.local", &pdf, "x").is_err());
-        assert!(request("192.168.1.20", "!!!", "x").unwrap_err().contains("base64"));
+        assert!(request("printer.local", &pdf, "x", Sides::OneSided).is_err());
+        assert!(request("192.168.1.20", "!!!", "x", Sides::OneSided).unwrap_err().contains("base64"));
         let not_pdf = base64::engine::general_purpose::STANDARD.encode(b"<html>");
-        assert!(request("192.168.1.20", &not_pdf, "x").unwrap_err().contains("PDF"));
-        assert!(request("192.168.1.20", "", "x").unwrap_err().contains("PDF"));
+        assert!(request("192.168.1.20", &not_pdf, "x", Sides::OneSided).unwrap_err().contains("PDF"));
+        assert!(request("192.168.1.20", "", "x", Sides::OneSided).unwrap_err().contains("PDF"));
     }
 
     #[test]
     fn answer_does_not_send_bad_requests() {
-        assert!(matches!(answer("p1".into(), "8.8.8.8", "", "x"), Out::PrintError { id, .. } if id == "p1"));
+        assert!(matches!(answer("p1".into(), "8.8.8.8", "", "x", Sides::OneSided), Out::PrintError { id, .. } if id == "p1"));
     }
 }

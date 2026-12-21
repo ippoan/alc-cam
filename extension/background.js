@@ -47,7 +47,7 @@
 // 起動して直近 7 日分のファイルを読み、そのまま返す (画面が表にして、見ている別の PC へ返す)。Chrome 109・担当カメラの無い PC で使う。
 // そのフォルダは {type:'legacy_alc_pick'} (0.5.20〜) で、host が出す Windows の窓から選べる。docs/extension-messages.md
 //
-// 印刷 (0.5.22〜): 点呼の画面が {type:'print_pdf', printer, pdf_base64, job_name} で頼む。宛先 (LAN のプリンター) を検めてから、
+// 印刷 (0.5.22〜): 点呼の画面が {type:'print_pdf', printer, pdf_base64, job_name, sides (0.5.23〜)} で頼む。宛先 (LAN のプリンター) を検めてから、
 // このためだけに host を起動して PDF を IPP でプリンターへ送らせる。docs/extension-messages.md
 //
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
@@ -730,16 +730,20 @@ async function pickLegacyAlc(dir = '', tabId) {
 const PRINT_TIMEOUT_MS = 120_000;
 // host が 1 通で受けるのは 32MB まで (host/src/native.rs の MAX_IN)。ほかの欄の分を残す
 const MAX_PDF_BASE64 = 32 * 1024 * 1024 - 64 * 1024;
+// IPP の sides の keyword (host はそのままプリンターへ付ける)
+const PRINT_SIDES = ['one-sided', 'two-sided-long-edge', 'two-sided-short-edge'];
 
 /** PDF をプリンターへ送る。宛先が違えば host を起動しない。画面が閉じても送り終えるまで待つ (途中で切るとプリンターに半端な PDF が残る) */
 async function printPdf(msg) {
   const printer = printerAddr(msg.printer);
   if (!printer) return { ok: false, error: 'invalid_printer' };
-  const { pdf_base64: pdf, job_name: jobName = '' } = msg;
+  const { pdf_base64: pdf, job_name: jobName = '', sides = 'one-sided' } = msg;
   if (typeof pdf !== 'string' || !pdf || pdf.length > MAX_PDF_BASE64) return { ok: false, error: 'invalid_pdf' };
   if (typeof jobName !== 'string' || jobName.length > 200) return { ok: false, error: 'invalid_job_name' };
+  // 片面・両面 (長辺綴じ / 短辺綴じ)。端末ごとに管理画面で決めた値を画面が付けてくる
+  if (!PRINT_SIDES.includes(sides)) return { ok: false, error: 'invalid_sides' };
   return askHost(
-    { type: 'print_pdf', printer, pdf_base64: pdf, job_name: jobName },
+    { type: 'print_pdf', printer, pdf_base64: pdf, job_name: jobName, sides },
     (m) => m.type === 'print_done' && { ok: true },
     { timeoutMs: PRINT_TIMEOUT_MS, timeoutError: 'プリンターから答えがありません' },
   );

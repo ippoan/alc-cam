@@ -106,7 +106,20 @@ pub enum In {
         pdf_base64: String,
         #[serde(default)]
         job_name: String,
+        /// 片面・両面 (長辺綴じ / 短辺綴じ) (0.5.23〜)。端末ごとに管理画面で決める。無い (0.5.22 の拡張) ときは片面
+        #[serde(default)]
+        sides: Sides,
     },
+}
+
+/// 印刷の片面・両面 (`print_pdf` の `sides`、0.5.23〜)。値は IPP の `sides` の keyword と同じ綴り
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Sides {
+    #[default]
+    OneSided,
+    TwoSidedLongEdge,
+    TwoSidedShortEdge,
 }
 
 /// 拡張が渡す NVR の接続先 (0.5.10〜)。担当カメラの NVR のチャンネルの RTSP と同じ host・ユーザー名・パスワード
@@ -265,6 +278,9 @@ mod tests {
         data.extend(frame(r#"{"type":"legacy_alc_read","id":"q1","dir":"C:\\検知機"}"#));
         data.extend(frame(r#"{"type":"legacy_alc_pick","id":"q2"}"#));
         data.extend(frame(r#"{"type":"print_pdf","id":"p1","printer":"192.0.2.10:631","pdf_base64":"JVBERg==","job_name":"日報"}"#));
+        data.extend(frame(r#"{"type":"print_pdf","id":"p2","printer":"192.0.2.10","pdf_base64":"JVBERg==","sides":"two-sided-short-edge"}"#));
+        data.extend(frame(r#"{"type":"print_pdf","id":"p3","printer":"192.0.2.10","pdf_base64":"JVBERg==","sides":"two-sided-long-edge"}"#));
+        data.extend(frame(r#"{"type":"print_pdf","id":"p4","printer":"192.0.2.10","pdf_base64":"JVBERg==","sides":"duplex"}"#));
         data.extend(frame(r#"{"type":"nope"}"#));
         let mut r = data.as_slice();
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into(), name: String::new() })));
@@ -296,8 +312,22 @@ mod tests {
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::LegacyAlcPick { id: "q2".into(), dir: String::new() })));
         assert_eq!(
             read(&mut r).unwrap(),
-            Some(Ok(In::PrintPdf { id: "p1".into(), printer: "192.0.2.10:631".into(), pdf_base64: "JVBERg==".into(), job_name: "日報".into() }))
+            Some(Ok(In::PrintPdf {
+                id: "p1".into(),
+                printer: "192.0.2.10:631".into(),
+                pdf_base64: "JVBERg==".into(),
+                job_name: "日報".into(),
+                sides: Sides::OneSided
+            }))
         );
+        for (id, sides) in [("p2", Sides::TwoSidedShortEdge), ("p3", Sides::TwoSidedLongEdge)] {
+            assert_eq!(
+                read(&mut r).unwrap(),
+                Some(Ok(In::PrintPdf { id: id.into(), printer: "192.0.2.10".into(), pdf_base64: "JVBERg==".into(), job_name: String::new(), sides }))
+            );
+        }
+        // 知らない sides は読めない (拡張が先に断る)
+        assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert_eq!(read(&mut r).unwrap(), None);
     }
