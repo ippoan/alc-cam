@@ -28,7 +28,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `pointer` | `viewer_id`, `pointer` (`{t, x, y}`) | 拠点 PC の画面共有を見ている管理者のマウス (0.5.2〜)。拡張の `cam_pointer` から。この PC の本物のカーソルを動かし、click で左クリックする (0.5.3〜。下の「画面共有のマウス」)。カメラの host が無ければ拡張がこれだけのために起動する (`config` は送らない) |
 | `idis_list` / `idis_list_day` / `idis_fetch` / `idis_cancel` | `id` ほか | IDIS の NVR の録画 (0.5.8〜)。下の「IDIS の NVR の録画」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `legacy_alc_read` / `legacy_alc_pick` | `id`, `dir` | 旧アルコール検知機の記録を読む (0.5.18〜)・そのフォルダを選ぶ窓を出す (0.5.20〜)。下の「旧アルコール検知機の記録」。拡張はこれだけのために host を起動する (`config` は送らない) |
-| `print_pdf` | `id`, `printer`, `pdf_base64`, `job_name` | PDF をプリンターへ IPP で送る (0.5.22〜)。下の「印刷」。拡張はこれだけのために host を起動する (`config` は送らない) |
+| `print_pdf` | `id`, `printer`, `pdf_base64`, `job_name`, `sides` (0.5.23〜) | PDF をプリンターへ IPP で送る (0.5.22〜)。下の「印刷」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `update_check` | `chrome` (Chrome の版の頭の数、0.5.21〜。分からなければ無し) | 6 時間ごととパネルの「今すぐ確認」。配信中は動いている host へ。host が動いていなければ (停止・待機・担当カメラ待ち) 拡張はこれだけのために起動し (`config` は送らない = RTSP は張らない)、`update` の答えが来たら切る |
 
 知らない `viewer_id` の `sdp_answer` / `ice_candidate` は無視して `log` を返す。上限を超える `start` は断って `peer` (`closed: true`) を返す (0.4.6 までは `log`)。
@@ -368,7 +368,7 @@ host は次の設定ファイルを使う: exe の隣の `idis.json`
 
 | 向き | type | 中身 |
 |---|---|---|
-| 拡張 → host | `print_pdf` | `id`, `printer` (`a.b.c.d` か `a.b.c.d:631`), `pdf_base64`, `job_name` |
+| 拡張 → host | `print_pdf` | `id`, `printer` (`a.b.c.d` か `a.b.c.d:631`), `pdf_base64`, `job_name`, `sides` (0.5.23〜。`one-sided` / `two-sided-long-edge` / `two-sided-short-edge`。無ければ `one-sided`) |
 | host → 拡張 | `print_done` | `id` |
 | host → 拡張 | `print_error` | `id`, `message` |
 
@@ -377,7 +377,9 @@ host は次の設定ファイルを使う: exe の隣の `idis.json`
 - IPP/1.1 の Print-Job (operation 0x0002) を `http://<ip>:631/ipp/print` へ POST (`Content-Type: application/ipp`)。operation attributes は
   `attributes-charset` utf-8・`attributes-natural-language` en・`printer-uri` `ipp://<ip>/ipp/print`・`requesting-user-name` alc-cam・
   `job-name` (制御文字を除いて 255 バイトまで。空なら alc-cam)・`document-format` application/octet-stream (プリンター側の自動判別に任せる)。
-  形は ippoan/alc-app-s3 の `crates/hub-core/src/printer.rs` の移植
+  形は ippoan/alc-app-s3 の `crates/hub-core/src/printer.rs` の移植。その後ろに job attributes (0.5.23〜) の `sides` (keyword) を必ず付ける:
+  受けた `sides` の値そのまま (無ければ `one-sided`。プリンターの既定に任せない)。知らない値のメッセージは読めない (`log` の「読めないメッセージ」)。
+  0.5.22 の host は `sides` を読まずに `sides` 無しで送る
 - HTTP 200 で IPP の status-code が 0x0000〜0x00FF (successful-ok 系) なら `print_done`、それ以外は status を付けて `print_error`。
   答えは 100 秒まで待つ。redirect は辿らない
 - 送るのは別スレッド (配信中の host でも映像を止めない)。PDF の中身はログにも文言にも出さない

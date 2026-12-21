@@ -242,7 +242,7 @@ test('印刷: 宛先を 631 付きにして host に 1 通送り、受けたら�
   await tick();
   const [port] = ports;
   const [{ id, ...sent }] = port.sent;
-  assert.deepEqual(sent, { type: 'print_pdf', printer: '192.168.1.20:631', pdf_base64: PDF, job_name: '日報 1234' });
+  assert.deepEqual(sent, { type: 'print_pdf', printer: '192.168.1.20:631', pdf_base64: PDF, job_name: '日報 1234', sides: 'one-sided' });
   port.onMessage.emit({ type: 'ready', version: '0.5.22' });
   port.onMessage.emit({ type: 'print_done', id: 'ほかの要求' });
   assert.equal(port.closed, 0);
@@ -256,11 +256,28 @@ test('印刷: プリンターの失敗をそのまま返す・画面が閉じて
   const answer = ask({ type: 'print_pdf', printer: '10.0.0.5:631', pdf_base64: PDF });
   await tick();
   assert.equal(ports[0].sent[0].job_name, '');
+  assert.equal(ports[0].sent[0].sides, 'one-sided');
   chrome.tabs.onRemoved.emit(7);
   assert.equal(ports[0].closed, 0);
   ports[0].onMessage.emit({ type: 'print_error', id: ports[0].sent[0].id, message: 'プリンターが断りました (IPP status 0x0400)' });
   assert.deepEqual(await answer, { ok: false, error: 'プリンターが断りました (IPP status 0x0400)' });
   assert.equal(ports[0].closed, 1);
+});
+
+test('印刷: sides の 3 値はそのまま host へ渡し、それ以外は host を起動せず invalid_sides', async () => {
+  for (const sides of ['one-sided', 'two-sided-long-edge', 'two-sided-short-edge']) {
+    ports = [];
+    const answer = ask({ type: 'print_pdf', printer: '192.168.1.20', pdf_base64: PDF, sides });
+    await tick();
+    assert.equal(ports[0].sent[0].sides, sides);
+    ports[0].onMessage.emit({ type: 'print_done', id: ports[0].sent[0].id });
+    assert.deepEqual(await answer, { ok: true });
+  }
+  ports = [];
+  for (const sides of [true, 'duplex', 'two-sided', 'ONE-SIDED', '', null, 1, {}]) {
+    assert.deepEqual(await ask({ type: 'print_pdf', printer: '192.168.1.20', pdf_base64: PDF, sides }), { ok: false, error: 'invalid_sides' });
+  }
+  assert.equal(ports.length, 0);
 });
 
 test('印刷: 答えが 120 秒来なければ諦める', async () => {
