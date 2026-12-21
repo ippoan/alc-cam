@@ -6,14 +6,18 @@
 //! あれば application/pdf で送る (自動判別では PDF と見分けず白紙を出す機種がある)。無い・聞けないときは
 //! application/octet-stream (プリンター側の自動判別。PDF を広告しないプリンターでも自動判別では印字できる)。
 //! HTTP は自己更新と同じ ureq (平文の http、redirect は辿らない)。
+//!
+//! LPR (0.5.26〜、`protocol` = `lpr`): IPP では受けても刷れない機種 (Canon iR-ADV の PDF ダイレクトプリント) のため、同じ IP の
+//! 515 へ LPR (RFC 1179) で PDF をそのまま送る。キューは `lp` (Canon のマニュアルの LPD のキュー名 LP / SPOOL / DIRECT のうち、
+//! 本体のスプールの設定に従うもの)。片面両面・縮小は送れない (プリンターの既定のまま)。std の TcpStream だけで送る。
 
-use std::io::Read;
-use std::net::Ipv4Addr;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::time::Duration;
 
 use base64::Engine;
 
-use crate::native::{Out, Sides};
+use crate::native::{Out, Protocol, Sides};
 
 /// IPP の port。宛先はこれだけ
 pub const IPP_PORT: u16 = 631;
@@ -33,6 +37,16 @@ const MAX_PROBE_RESPONSE: u64 = 1024 * 1024;
 const FORMAT_PDF: &str = "application/pdf";
 /// プリンターの自動判別に任せるときの document-format
 const FORMAT_AUTO: &str = "application/octet-stream";
+/// LPR (RFC 1179) の port。宛先の IP は IPP と同じ
+pub const LPR_PORT: u16 = 515;
+/// LPR のキュー名 (Canon の LPD の `LP`: 本体のスプールの設定に従う)
+const LPR_QUEUE: &str = "lp";
+/// LPR の control file の H (送った host) と P (user)、control file / data file の名前の末尾
+const LPR_NAME: &str = "alc-cam";
+/// LPR の control file の J・N の上限 (RFC 1179 の J は 99 文字まで)
+const LPR_MAX_NAME: usize = 99;
+/// LPR で送ったときの `print_done` の `format`
+pub const FORMAT_LPR: &str = "LPR (application/pdf)";
 
 /// 宛先の検証 (auth-worker の保存時・拡張・ここの 3 か所で同じ規則): IPv4 のプライベート範囲 (10/8, 172.16/12, 192.168/16) の
 /// `a.b.c.d` か `a.b.c.d:631`。port は 631 だけ (省略時 631)。ホスト名は不可
@@ -213,12 +227,20 @@ pub fn print_job_body(ip: Ipv4Addr, pdf: &[u8], job_name: &str, sides: Sides, fi
     body
 }
 
-/// 送る (呼び手は別スレッド)。答えは `print_done` か `print_error`。先に形式を聞く (聞けなくても印刷は止めない)
-pub fn answer(id: String, printer: &str, pdf_base64: &str, job_name: &str, sides: Sides, fit: bool) -> Out {
+/// 送る (呼び手は別スレッド)。答えは `print_done` か `print_error`。IPP は先に形式を聞く (聞けなくても印刷は止めない)。
+/// LPR は形式を聞かず、`sides`・`fit` も使わない
+pub fn answer(id: String, printer: &str, pdf_base64: &str, job_name: &str, sides: Sides, fit: bool, protocol: Protocol) -> Out {
     let (ip, pdf) = match request(printer, pdf_base64) {
         Ok(v) => v,
         Err(message) => return Out::PrintError { id, message },
     };
+    if protocol == Protocol::Lpr {
+        let addr = SocketAddr::V4(SocketAddrV4::new(ip, LPR_PORT));
+        return match send_lpr(addr, lpr_job_number(), job_name, &pdf) {
+            Ok(()) => Out::PrintDone { id, format: FORMAT_LPR.into() },
+            Err(message) => Out::PrintError { id, message: format!("{message} (形式: {FORMAT_LPR})") },
+        };
+    }
     let format = choose_format(&probe_formats(ip));
     match send(ip, &print_job_body(ip, &pdf, job_name, sides, fit, format)) {
         Ok(()) => Out::PrintDone { id, format: format_label(format) },
@@ -263,6 +285,93 @@ fn post(ip: Ipv4Addr, body: &[u8], timeout: Duration, limit: u64) -> Result<(u16
         .read_to_end(&mut buf)
         .map_err(|e| format!("プリンターの答えが読めません: {e}"))?;
     Ok((http, buf))
+}
+
+/// LPR の job 番号 (000〜999)。同じ host から続けて送ったジョブがプリンターで混ざらないよう時刻から作る
+fn lpr_job_number() -> u16 {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos() as u64 + d.as_secs()).unwrap_or(0);
+    (nanos % 1000) as u16
+}
+
+/// control file の 1 行に入れられる形にする: 制御文字を除き 99 バイト以内 (文字の途中では切らない)。空なら `alc-cam`
+fn lpr_name(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars().filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > LPR_MAX_NAME {
+            break;
+        }
+        out.push(c);
+    }
+    if out.trim().is_empty() {
+        LPR_NAME.into()
+    } else {
+        out
+    }
+}
+
+/// data file の名前 `dfA<job#3 桁><host>`
+fn lpr_data_name(job: u16) -> String {
+    format!("dfA{job:03}{LPR_NAME}")
+}
+
+/// control file の名前 `cfA<job#3 桁><host>`
+fn lpr_control_name(job: u16) -> String {
+    format!("cfA{job:03}{LPR_NAME}")
+}
+
+/// receive job (02): `\x02<queue>\n`
+pub fn lpr_receive_job() -> Vec<u8> {
+    format!("\x02{LPR_QUEUE}\n").into_bytes()
+}
+
+/// control file の中身。`l` は無加工 (PDF をそのまま) で 1 回印字。バナーページ (`L`) は付けない
+pub fn lpr_control_file(job: u16, job_name: &str) -> Vec<u8> {
+    let name = lpr_name(job_name);
+    let data = lpr_data_name(job);
+    format!("H{LPR_NAME}\nP{LPR_NAME}\nJ{name}\nl{data}\nU{data}\nN{name}\n").into_bytes()
+}
+
+/// receive control file (02) / receive data file (03) の subcommand: `<code><len> <name>\n`
+pub fn lpr_subcommand(code: u8, len: usize, name: &str) -> Vec<u8> {
+    let mut buf = vec![code];
+    buf.extend_from_slice(format!("{len} {name}\n").as_bytes());
+    buf
+}
+
+/// プリンターの ack (1 バイト) を読む。0 なら Ok、それ以外・切れたらどの段かを付けて Err
+pub fn read_lpr_ack(r: &mut impl Read, stage: &str) -> Result<(), String> {
+    let mut ack = [0u8; 1];
+    match r.read(&mut ack) {
+        Ok(0) => Err(format!("プリンターが {stage} の答えの前に切りました (LPR)")),
+        Ok(_) if ack[0] == 0 => Ok(()),
+        Ok(_) => Err(format!("プリンターが {stage} を断りました (LPR ack 0x{:02x})", ack[0])),
+        Err(e) => Err(format!("プリンターの {stage} の答えが読めません (LPR): {e}")),
+    }
+}
+
+/// LPR で 1 ジョブ送る: receive job → control file → data file (PDF + 0x00)。各段で ack 0 を待つ
+pub fn send_lpr(addr: SocketAddr, job: u16, job_name: &str, pdf: &[u8]) -> Result<(), String> {
+    let ip = addr.ip();
+    let mut s = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).map_err(|e| format!("プリンター ({ip}:{}) に繋がりません (LPR): {e}", addr.port()))?;
+    s.set_read_timeout(Some(TIMEOUT)).and_then(|()| s.set_write_timeout(Some(TIMEOUT))).map_err(|e| format!("LPR の接続を設定できません: {e}"))?;
+    let write = |s: &mut TcpStream, buf: &[u8], stage: &str| s.write_all(buf).map_err(|e| format!("プリンターへ {stage} を送れません (LPR): {e}"));
+
+    write(&mut s, &lpr_receive_job(), "受付 (receive job)")?;
+    read_lpr_ack(&mut s, "受付 (receive job)")?;
+
+    let control = lpr_control_file(job, job_name);
+    write(&mut s, &lpr_subcommand(0x02, control.len(), &lpr_control_name(job)), "control file の見出し")?;
+    read_lpr_ack(&mut s, "control file の見出し")?;
+    write(&mut s, &control, "control file")?;
+    write(&mut s, &[0], "control file")?;
+    read_lpr_ack(&mut s, "control file")?;
+
+    write(&mut s, &lpr_subcommand(0x03, pdf.len(), &lpr_data_name(job)), "data file の見出し")?;
+    read_lpr_ack(&mut s, "data file の見出し")?;
+    write(&mut s, pdf, "PDF")?;
+    write(&mut s, &[0], "PDF")?;
+    read_lpr_ack(&mut s, "PDF (data file)")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -470,6 +579,90 @@ mod tests {
 
     #[test]
     fn answer_does_not_send_bad_requests() {
-        assert!(matches!(answer("p1".into(), "8.8.8.8", "", "x", Sides::OneSided, true), Out::PrintError { id, .. } if id == "p1"));
+        for protocol in [Protocol::Ipp, Protocol::Lpr] {
+            assert!(matches!(answer("p1".into(), "8.8.8.8", "", "x", Sides::OneSided, true, protocol), Out::PrintError { id, .. } if id == "p1"));
+        }
+    }
+
+    #[test]
+    fn lpr_commands_layout() {
+        assert_eq!(lpr_receive_job(), b"\x02lp\n");
+        assert_eq!(
+            lpr_control_file(7, "日報 1234"),
+            "Halc-cam\nPalc-cam\nJ日報 1234\nldfA007alc-cam\nUdfA007alc-cam\nN日報 1234\n".as_bytes()
+        );
+        // 改行は入れない (行が割れる)・空は alc-cam・99 バイトまで
+        let c = String::from_utf8(lpr_control_file(123, "a\nb")).unwrap();
+        assert!(c.contains("\nJab\n") && c.contains("ldfA123alc-cam\n"), "{c}");
+        assert!(String::from_utf8(lpr_control_file(0, "\r\n")).unwrap().contains("\nJalc-cam\n"));
+        assert_eq!(lpr_name(&"あ".repeat(50)).len(), 99);
+        assert_eq!(lpr_subcommand(0x02, 61, &lpr_control_name(7)), b"\x0261 cfA007alc-cam\n");
+        assert_eq!(lpr_subcommand(0x03, 12345, &lpr_data_name(999)), b"\x0312345 dfA999alc-cam\n");
+        assert!(lpr_job_number() < 1000);
+    }
+
+    #[test]
+    fn lpr_ack() {
+        assert_eq!(read_lpr_ack(&mut &[0u8][..], "受付"), Ok(()));
+        let e = read_lpr_ack(&mut &[1u8][..], "受付").unwrap_err();
+        assert!(e.contains("受付") && e.contains("0x01"), "{e}");
+        assert!(read_lpr_ack(&mut &[][..], "PDF").unwrap_err().contains("切りました"));
+    }
+
+    /// 偽の LPD: ack を `acks` の順に返しながら受けたバイト列を全部返す (`acks` が尽きたら切る)
+    fn fake_lpd(acks: Vec<u8>) -> (SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            // 送り手は 1 段ごとに ack を待つので、読めたら 1 段と数える (受付・見出し・control file + 0・見出し・PDF + 0)
+            let mut stages = [b'\n', b'\n', 0, b'\n', 0].into_iter();
+            for ack in acks {
+                let end = stages.next().unwrap();
+                loop {
+                    let n = s.read(&mut buf).unwrap();
+                    if n == 0 {
+                        return got;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                    if buf[n - 1] == end {
+                        break;
+                    }
+                }
+                s.write_all(&[ack]).unwrap();
+            }
+            got
+        });
+        (addr, h)
+    }
+
+    #[test]
+    fn send_lpr_round_trip() {
+        let (addr, h) = fake_lpd(vec![0; 5]);
+        let pdf = b"%PDF-1.4\nbody";
+        assert_eq!(send_lpr(addr, 42, "日報", pdf), Ok(()));
+        let control = lpr_control_file(42, "日報");
+        let mut want = lpr_receive_job();
+        want.extend(lpr_subcommand(0x02, control.len(), "cfA042alc-cam"));
+        want.extend(&control);
+        want.push(0);
+        want.extend(lpr_subcommand(0x03, pdf.len(), "dfA042alc-cam"));
+        want.extend(pdf);
+        want.push(0);
+        assert_eq!(h.join().unwrap(), want);
+    }
+
+    #[test]
+    fn send_lpr_reports_the_refusing_stage() {
+        let (addr, h) = fake_lpd(vec![1]);
+        let e = send_lpr(addr, 1, "x", b"%PDF").unwrap_err();
+        assert!(e.contains("受付") && e.contains("0x01"), "{e}");
+        h.join().unwrap();
+        let (addr, h) = fake_lpd(vec![0, 0, 0, 0, 2]);
+        let e = send_lpr(addr, 1, "x", b"%PDF").unwrap_err();
+        assert!(e.contains("PDF (data file)") && e.contains("0x02"), "{e}");
+        h.join().unwrap();
     }
 }

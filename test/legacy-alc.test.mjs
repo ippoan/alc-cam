@@ -242,7 +242,7 @@ test('印刷: 宛先を 631 付きにして host に 1 通送り、受けたら�
   await tick();
   const [port] = ports;
   const [{ id, ...sent }] = port.sent;
-  assert.deepEqual(sent, { type: 'print_pdf', printer: '192.168.1.20:631', pdf_base64: PDF, job_name: '日報 1234', sides: 'one-sided', fit: true });
+  assert.deepEqual(sent, { type: 'print_pdf', printer: '192.168.1.20:631', pdf_base64: PDF, job_name: '日報 1234', sides: 'one-sided', fit: true, protocol: 'ipp' });
   port.onMessage.emit({ type: 'ready', version: '0.5.22' });
   port.onMessage.emit({ type: 'print_done', id: 'ほかの要求' });
   assert.equal(port.closed, 0);
@@ -302,6 +302,26 @@ test('印刷: fit の true/false はそのまま・省略は true で host へ�
   ports = [];
   for (const fit of ['true', 'fit', 1, 0, null, {}, []]) {
     assert.deepEqual(await ask({ type: 'print_pdf', printer: '192.168.1.20', pdf_base64: PDF, fit }), { ok: false, error: 'invalid_fit' });
+  }
+  assert.equal(ports.length, 0);
+});
+
+test('印刷: protocol の ipp/lpr はそのまま・省略は ipp で host へ渡し、それ以外は host を起動せず invalid_protocol', async () => {
+  for (const [protocol, want] of [['ipp', 'ipp'], ['lpr', 'lpr'], [undefined, 'ipp']]) {
+    ports = [];
+    const msg = { type: 'print_pdf', printer: '192.168.1.20:631', pdf_base64: PDF };
+    if (protocol !== undefined) msg.protocol = protocol;
+    const answer = ask(msg);
+    await tick();
+    assert.equal(ports[0].sent[0].protocol, want);
+    // LPR でも宛先は 631 の正規形のまま渡す (host が同じ IP の 515 へ送る)
+    assert.equal(ports[0].sent[0].printer, '192.168.1.20:631');
+    ports[0].onMessage.emit({ type: 'print_done', id: ports[0].sent[0].id, format: want === 'lpr' ? 'LPR (application/pdf)' : 'application/pdf' });
+    assert.deepEqual(await answer, { ok: true, format: want === 'lpr' ? 'LPR (application/pdf)' : 'application/pdf' });
+  }
+  ports = [];
+  for (const protocol of ['LPR', 'raw', 'ipps', '', null, 1, true, {}]) {
+    assert.deepEqual(await ask({ type: 'print_pdf', printer: '192.168.1.20', pdf_base64: PDF, protocol }), { ok: false, error: 'invalid_protocol' });
   }
   assert.equal(ports.length, 0);
 });

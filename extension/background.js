@@ -47,8 +47,8 @@
 // 起動して直近 7 日分のファイルを読み、そのまま返す (画面が表にして、見ている別の PC へ返す)。Chrome 109・担当カメラの無い PC で使う。
 // そのフォルダは {type:'legacy_alc_pick'} (0.5.20〜) で、host が出す Windows の窓から選べる。docs/extension-messages.md
 //
-// 印刷 (0.5.22〜): 点呼の画面が {type:'print_pdf', printer, pdf_base64, job_name, sides (0.5.23〜), fit (0.5.24〜)} で頼む。宛先 (LAN のプリンター) を検めてから、
-// このためだけに host を起動して PDF を IPP でプリンターへ送らせる。docs/extension-messages.md
+// 印刷 (0.5.22〜): 点呼の画面が {type:'print_pdf', printer, pdf_base64, job_name, sides (0.5.23〜), fit (0.5.24〜), protocol (0.5.26〜)} で頼む。宛先 (LAN のプリンター) を検めてから、
+// このためだけに host を起動して PDF を IPP (か LPR) でプリンターへ送らせる。docs/extension-messages.md
 //
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
 // 配信中なら動いている host へ、そうでなければ (停止・待機・担当カメラ待ち) 確認のためだけに起動し、答えが来たら切る。
@@ -732,20 +732,24 @@ const PRINT_TIMEOUT_MS = 120_000;
 const MAX_PDF_BASE64 = 32 * 1024 * 1024 - 64 * 1024;
 // IPP の sides の keyword (host はそのままプリンターへ付ける)
 const PRINT_SIDES = ['one-sided', 'two-sided-long-edge', 'two-sided-short-edge'];
+// 送り方 (0.5.26〜): ipp は 631 へ IPP、lpr は同じ IP の 515 へ LPR (片面両面・縮小は送れない)
+const PRINT_PROTOCOLS = ['ipp', 'lpr'];
 
 /** PDF をプリンターへ送る。宛先が違えば host を起動しない。画面が閉じても送り終えるまで待つ (途中で切るとプリンターに半端な PDF が残る) */
 async function printPdf(msg) {
   const printer = printerAddr(msg.printer);
   if (!printer) return { ok: false, error: 'invalid_printer' };
-  const { pdf_base64: pdf, job_name: jobName = '', sides = 'one-sided', fit = true } = msg;
+  const { pdf_base64: pdf, job_name: jobName = '', sides = 'one-sided', fit = true, protocol = 'ipp' } = msg;
   if (typeof pdf !== 'string' || !pdf || pdf.length > MAX_PDF_BASE64) return { ok: false, error: 'invalid_pdf' };
   if (typeof jobName !== 'string' || jobName.length > 200) return { ok: false, error: 'invalid_job_name' };
   // 片面・両面 (長辺綴じ / 短辺綴じ)。端末ごとに管理画面で決めた値を画面が付けてくる
   if (!PRINT_SIDES.includes(sides)) return { ok: false, error: 'invalid_sides' };
   // 用紙に合わせて縮小 (IPP の print-scaling=fit)。端末ごとに管理画面で決めた値。省略は true
   if (typeof fit !== 'boolean') return { ok: false, error: 'invalid_fit' };
+  // 送り方。端末ごとに管理画面で決めた値。省略は ipp
+  if (!PRINT_PROTOCOLS.includes(protocol)) return { ok: false, error: 'invalid_protocol' };
   return askHost(
-    { type: 'print_pdf', printer, pdf_base64: pdf, job_name: jobName, sides, fit },
+    { type: 'print_pdf', printer, pdf_base64: pdf, job_name: jobName, sides, fit, protocol },
     // format は host が送った document-format (0.5.25〜。それより前の host は付けない)
     (m) => m.type === 'print_done' && { ok: true, ...(typeof m.format === 'string' ? { format: m.format } : {}) },
     { timeoutMs: PRINT_TIMEOUT_MS, timeoutError: 'プリンターから答えがありません' },

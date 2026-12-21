@@ -9,7 +9,7 @@
 //!                   idis_list / idis_list_day / idis_fetch / idis_cancel   (IDIS の NVR の録画。`idis`。拡張がこれだけのために起動する)
 //!                   legacy_alc_read / legacy_alc_pick   (旧アルコール検知機のファイルを読む・フォルダを選ぶ窓を出す。`legacy_alc`・
 //!                   `legacy_pick`。拡張がこれだけのために起動する)
-//!                   print_pdf   (PDF をプリンターへ IPP で送る。`print`。拡張がこれだけのために起動する)
+//!                   print_pdf   (PDF をプリンターへ IPP か LPR で送る。`print`。拡張がこれだけのために起動する)
 //!   拡張 ◀─stdout── ready / sdp_offer / camera / peer / log / update / restart
 //!                   idis_days / idis_hours / idis_progress / idis_done / idis_error / legacy_alc_files / legacy_alc_picked /
 //!                   legacy_alc_error / print_done / print_error
@@ -282,11 +282,11 @@ fn main() {
                 Err(message) => out(Out::LegacyAlcError { id, message }),
             },
             // 映像を止めないよう別スレッドで送る
-            Some(Ok(In::PrintPdf { id, printer, pdf_base64, job_name, sides, fit })) => {
+            Some(Ok(In::PrintPdf { id, printer, pdf_base64, job_name, sides, fit, protocol })) => {
                 printing += 1;
                 let tx = print_tx.clone();
                 thread::spawn(move || {
-                    let _ = tx.send(print::answer(id, &printer, &pdf_base64, &job_name, sides, fit));
+                    let _ = tx.send(print::answer(id, &printer, &pdf_base64, &job_name, sides, fit, protocol));
                 });
             }
         }

@@ -112,6 +112,9 @@ pub enum In {
         /// 用紙に合わせて縮小する (IPP の `print-scaling` = `fit`、0.5.24〜)。端末ごとに管理画面で決める。無い (0.5.23 以前の拡張) ときは true
         #[serde(default = "default_true")]
         fit: bool,
+        /// 送り方 (0.5.26〜)。端末ごとに管理画面で決める。無い (0.5.25 以前の拡張) ときは IPP
+        #[serde(default)]
+        protocol: Protocol,
     },
 }
 
@@ -127,6 +130,15 @@ pub enum Sides {
     OneSided,
     TwoSidedLongEdge,
     TwoSidedShortEdge,
+}
+
+/// 印刷の送り方 (`print_pdf` の `protocol`、0.5.26〜)。`ipp` は 631 へ IPP の Print-Job、`lpr` は同じ IP の 515 へ LPR (RFC 1179)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    #[default]
+    Ipp,
+    Lpr,
 }
 
 /// 拡張が渡す NVR の接続先 (0.5.10〜)。担当カメラの NVR のチャンネルの RTSP と同じ host・ユーザー名・パスワード
@@ -292,6 +304,9 @@ mod tests {
         data.extend(frame(r#"{"type":"print_pdf","id":"p5","printer":"192.0.2.10","pdf_base64":"JVBERg==","fit":true}"#));
         data.extend(frame(r#"{"type":"print_pdf","id":"p6","printer":"192.0.2.10","pdf_base64":"JVBERg==","fit":false}"#));
         data.extend(frame(r#"{"type":"print_pdf","id":"p7","printer":"192.0.2.10","pdf_base64":"JVBERg==","fit":"no"}"#));
+        data.extend(frame(r#"{"type":"print_pdf","id":"p8","printer":"192.0.2.10","pdf_base64":"JVBERg==","protocol":"ipp"}"#));
+        data.extend(frame(r#"{"type":"print_pdf","id":"p9","printer":"192.0.2.10","pdf_base64":"JVBERg==","protocol":"lpr"}"#));
+        data.extend(frame(r#"{"type":"print_pdf","id":"p10","printer":"192.0.2.10","pdf_base64":"JVBERg==","protocol":"raw"}"#));
         data.extend(frame(r#"{"type":"nope"}"#));
         let mut r = data.as_slice();
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into(), name: String::new() })));
@@ -329,13 +344,14 @@ mod tests {
                 pdf_base64: "JVBERg==".into(),
                 job_name: "日報".into(),
                 sides: Sides::OneSided,
-                fit: true
+                fit: true,
+                protocol: Protocol::Ipp
             }))
         );
         for (id, sides) in [("p2", Sides::TwoSidedShortEdge), ("p3", Sides::TwoSidedLongEdge)] {
             assert_eq!(
                 read(&mut r).unwrap(),
-                Some(Ok(In::PrintPdf { id: id.into(), printer: "192.0.2.10".into(), pdf_base64: "JVBERg==".into(), job_name: String::new(), sides, fit: true }))
+                Some(Ok(In::PrintPdf { id: id.into(), printer: "192.0.2.10".into(), pdf_base64: "JVBERg==".into(), job_name: String::new(), sides, fit: true, protocol: Protocol::Ipp }))
             );
         }
         // 知らない sides は読めない (拡張が先に断る)
@@ -349,12 +365,30 @@ mod tests {
                     pdf_base64: "JVBERg==".into(),
                     job_name: String::new(),
                     sides: Sides::OneSided,
-                    fit
+                    fit,
+                    protocol: Protocol::Ipp
                 }))
             );
         }
         // boolean でない fit は読めない (拡張が先に断る)
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
+        // protocol (0.5.26〜): 無ければ ipp、知らない値は読めない (拡張が先に断る)
+        for (id, protocol) in [("p8", Protocol::Ipp), ("p9", Protocol::Lpr)] {
+            assert_eq!(
+                read(&mut r).unwrap(),
+                Some(Ok(In::PrintPdf {
+                    id: id.into(),
+                    printer: "192.0.2.10".into(),
+                    pdf_base64: "JVBERg==".into(),
+                    job_name: String::new(),
+                    sides: Sides::OneSided,
+                    fit: true,
+                    protocol
+                }))
+            );
+        }
+        assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
+        // 知らない type
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert_eq!(read(&mut r).unwrap(), None);
     }
