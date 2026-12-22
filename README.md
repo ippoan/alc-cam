@@ -62,6 +62,7 @@ WebRTC (P2P) で見る側へ届ける。alc-gw (Go の常駐アプリ) を置か
 | `scripts/` | Release に付ける物 (host・拡張の zip・`alc-cam.json`・`alc-cam.msi`) を作る `pack-release.ps1`。MSI は `alc-cam.wxs` + `build-msi.ps1`、検査は `check-msi.ps1` |
 | `crates/cam-rtsp/` | RTSP (Digest・TCP interleaved) → H.264 Annex B と音声 (AAC / G.711)。I/O を持たない |
 | `extension/` | 拠点側の Chrome 拡張 (MV3)。配信は `background.js` (service worker)、`lib/config.js` が鍵の受け取りと担当カメラの取得、`panel.*` は状態表示。ID は `key` で `icmmpdjddlphkbokdalofdjpkcgfiggd` に固定 |
+| `host/src/phone_tenko.rs`・`extension/lib/phone-tenko.js` | 携帯で点呼のビーコンと受信 (BLE、0.5.28〜)。カメラの配信とは別の host のプロセス。`docs/host-protocol.md` の「携帯で点呼のビーコン」 |
 | `test/` | 偽カメラ・cam-room のローカル版・見る側のページと、それらを通す `e2e.mjs` |
 | `crates/cam-sd/` | カメラの SD 録画の一覧・取り出し・時刻の扱い (I/O を持たない) |
 | `crates/cam-mp4/` | MP4 を再エンコードせずに切ってつなぐ (moov を読み、出力の頭と写す区間を返す。I/O を持たない) |

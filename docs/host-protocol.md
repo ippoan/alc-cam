@@ -30,6 +30,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `legacy_alc_read` / `legacy_alc_pick` | `id`, `dir` | 旧アルコール検知機の記録を読む (0.5.18〜)・そのフォルダを選ぶ窓を出す (0.5.20〜)。下の「旧アルコール検知機の記録」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `print_pdf` | `id`, `printer`, `pdf_base64`, `job_name`, `sides` (0.5.23〜), `fit` (0.5.24〜), `protocol` (0.5.26〜) | PDF をプリンターへ IPP (0.5.26〜 は LPR も) で送る (0.5.22〜)。下の「印刷」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `printer_info` | `id`, `printer` | プリンターの機種名と扱える形式を IPP で聞く (0.5.27〜)。下の「印刷」。拡張はこれだけのために host を起動する (`config` は送らない) |
+| `beacon` / `phone_tenko_status` | `value`, `until_ms` / `id` | 携帯で点呼のビーコンを出す (差し替えも同じ)・この PC で使えるか (0.5.28〜)。下の「携帯で点呼のビーコン」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `update_check` | `chrome` (Chrome の版の頭の数、0.5.21〜。分からなければ無し) | 6 時間ごととパネルの「今すぐ確認」。配信中は動いている host へ。host が動いていなければ (停止・待機・担当カメラ待ち) 拡張はこれだけのために起動し (`config` は送らない = RTSP は張らない)、`update` の答えが来たら切る |
 
 知らない `viewer_id` の `sdp_answer` / `ice_candidate` は無視して `log` を返す。上限を超える `start` は断って `peer` (`closed: true`) を返す (0.4.6 までは `log`)。
@@ -47,6 +48,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `legacy_alc_files` / `legacy_alc_picked` / `legacy_alc_error` | `id` ほか | 旧アルコール検知機の記録の答え (0.5.18〜)。下の「旧アルコール検知機の記録」 |
 | `print_done` / `print_error` | `id` (`print_done` は `format` (0.5.25〜)、`print_error` は `message` も) | `print_pdf` の答え (0.5.22〜)。下の「印刷」。`print_error` は `printer_info` の宛先が違うときにも返す (0.5.27〜) |
 | `printer_info` | `id`, `model` (文字列か null), `formats` (文字列の配列) | `printer_info` の答え (0.5.27〜)。下の「印刷」 |
+| `heard` / `state` / `phone_tenko_status` | `answers` / `on`, `message` / `id`, `supported`, `message` | 携帯で点呼 (0.5.28〜)。下の「携帯で点呼のビーコン」 |
 | `restart` | `message` | (0.4.6〜) 自己更新で exe を入れ替えたので、見る人が居ない今のうちに TEARDOWN して終わる。拡張は待たずに起動し直す (古い拡張は知らない type を捨て、落ちたものとして 1 秒後に起動し直す) |
 | `update` | `state`, `current`, `latest`, `message`, `extension_deferred`, `extension_on_idle`, `extension_installed` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は見る人が居ないときに `restart` して新しい exe で起動し直す、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた。`extension_on_idle` (0.4.9〜): その拡張は host が見る人 0 人になった巡で自分から入れるので、拡張は 2 分後の確認し直しを予約しない (`false` か無い = 0.4.8 までの host。拡張は 2 分後に確認し直す)。`extension_installed` (0.4.9〜): この確認で拡張のフォルダを入れ替えたか、版はそのままで manifest をこの PC の Chrome に合わせて書き換えた (0.5.21〜。114 未満なら `sidePanel` の権限と `side_panel` を除き、114 以降なら戻す。違うときだけ)。拡張は見る人が居ても読み込み直す (host が見る人 0 人を確かめたか、見る側の強制) |
 
@@ -407,6 +409,29 @@ host は次の設定ファイルを使う: exe の隣の `idis.json`
   `formats` は `document-format-supported` の値をプリンターの答えの並びのまま。**繋がらない・HTTP 200 以外・IPP の status がエラー・答えが崩れている
   ときもエラーにせず** `model: null`・`formats: []` の `printer_info` を返す (印刷はできるかもしれないので、分からないだけとして扱う)。
   別スレッドで聞く (印刷と同じ)。`print_pdf` の動きと `print_done` の形は変わらない
+
+## 携帯で点呼のビーコン (0.5.28〜。`host/src/phone_tenko.rs`)
+
+点呼の画面がつながっている間、ビーコン (呼び) を出し続け、机の上の携帯の答えをまとめて返す (Refs ippoan/alc-app#1237)。
+カメラの host とは別のプロセスで、拡張が画面の port 1 本につき 1 つ起動する。stdin が閉じたら電波を止めて終わる。
+画面とやり取りする形 (`heard` の 1 件の中身など) は `docs/extension-messages.md` の「`phone-tenko`」。拡張はそのまま中継する。
+
+電波 (BLE の広告、company 0xFFFF の manufacturer data):
+
+| 向き | 中身 |
+|---|---|
+| 呼び (PC → 携帯) | `"ALCT"` 4B + 値 8B = 12B |
+| 答え (携帯 → PC) | `"ALCR"` 4B + 状態 1B + 乱数 4B + 署名 12B = 21B |
+
+- 21 バイトで `"ALCR"` から始まる物だけを数える。**署名の検算はしない** (鍵は host に来ない。サーバーの仕事)。電波のアドレスは読まない
+- 同じ値の `beacon` は期限を延ばすだけ。違う値なら広告だけを差し替え、受信は続ける。`until_ms` を過ぎたら自分で止め、次の `beacon` を待つ
+- 答えには、受けたときに出していた値を付ける。替えてから 15 秒は前の値も `prev_value` に付ける (携帯は 1 回に 8 秒答え続けるため)
+- `state` は変わったときだけ。止まる理由は、値の期限切れ・Bluetooth がオフ (無い)・広告や受信の中断・10 秒たっても始まらない、を見分ける。
+  期限切れのほかは 5 秒おきに出し直す
+- スリープ: 巡 (0.1 秒ごと) の間に PC の時計が 30 秒以上飛んだら、受信ごと作り直して `state` の `message` で知らせる
+- BLE は WinRT (`phone_tenko/win.rs`、`windows` crate)。Windows 7 向けの 32 ビット host には入れず (`phone_tenko/off.rs`)、
+  `phone_tenko_status` に `supported: false`、`beacon` に `state` の `on: false` を返す
+- BLE の扱いは ippoan/ble-presence-pc の `host/src/ble_windows.rs` (スマホでログイン) が元。直すときは両方を見る
 
 ## 録画の再生 (データチャネル `ptz` の `type: "rec"`、0.5.11〜。`host/src/rec.rs`)
 

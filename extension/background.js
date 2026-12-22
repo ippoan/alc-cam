@@ -51,6 +51,8 @@
 // このためだけに host を起動して PDF を IPP (か LPR) でプリンターへ送らせる。docs/extension-messages.md
 // 機種名 (0.5.27〜): {type:'printer_info', printer} で、host にプリンターの機種名と扱える形式を IPP で聞かせる。docs/extension-messages.md
 //
+// 携帯で点呼 (0.5.28〜): 点呼の画面が port 'phone-tenko' でつないでいる間だけ、このためだけの host がビーコンを出す。lib/phone-tenko.js
+//
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
 // 配信中なら動いている host へ、そうでなければ (停止・待機・担当カメラ待ち) 確認のためだけに起動し、答えが来たら切る。
 // host は自分の exe と、この拡張のフォルダ (%LOCALAPPDATA%\alc-cam\extension、見る人が居ない時だけ) を Release の版に入れ替える。
@@ -59,6 +61,7 @@
 
 import { HOST_NAME, Host } from './lib/host.js';
 import { idisInit, idisRequest } from './lib/idis.js';
+import { connectPhoneTenko } from './lib/phone-tenko.js';
 import { CamRoom } from './lib/signaling.js';
 import { CONTROL_ACTIONS, fetchMine, fromPwa, parsePointerMessage, parseTokenMessage, printerAddr, redactRtsp, rtspUrl, tokenSub } from './lib/config.js';
 import { LEGACY_KEYS, LEGACY_PASSWORD_KEY, PASSWORDS_KEY, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
@@ -776,6 +779,18 @@ async function printerInfo(msg, tabId) {
   );
 }
 
+// ---- 携帯で点呼 --------------------------------------------------------------
+
+const PHONE_TENKO_STATUS_TIMEOUT_MS = 10_000;
+
+/** この PC で携帯で点呼が使えるか (0.5.28〜) */
+const phoneTenkoStatus = (tabId) =>
+  askHost(
+    { type: 'phone_tenko_status' },
+    (m) => m.type === 'phone_tenko_status' && { ok: true, supported: m.supported === true, message: m.message ?? null },
+    { timeoutMs: PHONE_TENKO_STATUS_TIMEOUT_MS, timeoutError: 'host から答えがありません', tabId },
+  );
+
 async function onExternal(msg, sender) {
   // 鍵 (parseTokenMessage が origin も確かめる)
   const t = parseTokenMessage(msg, sender);
@@ -793,6 +808,7 @@ async function onExternal(msg, sender) {
   if (msg?.type === 'legacy_alc_pick') return pickLegacyAlc(msg.dir, sender.tab?.id);
   if (msg?.type === 'print_pdf') return printPdf(msg);
   if (msg?.type === 'printer_info') return printerInfo(msg, sender.tab?.id);
+  if (msg?.type === 'phone_tenko_status') return phoneTenkoStatus(sender.tab?.id);
   if (msg?.type === 'cam_status') return { ok: true, status: await snapshot() };
   // IDIS の NVR の録画 (0.5.9〜。パネルの欄と同じ idisRequest)。Windows 7 (サイドパネルの無い Chrome) では使わない
   if (msg?.type === 'cam_idis') {
@@ -813,6 +829,8 @@ chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
     .catch((e) => sendResponse({ ok: false, error: e.message }));
   return true;
 });
+
+chrome.runtime.onConnectExternal.addListener(connectPhoneTenko);
 
 chrome.runtime.onStartup.addListener(resync);
 chrome.runtime.onInstalled.addListener(resync);

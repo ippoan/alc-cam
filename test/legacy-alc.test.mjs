@@ -35,6 +35,7 @@ globalThis.chrome = {
     reload: () => reloads++,
     onMessage: event(),
     onMessageExternal,
+    onConnectExternal: event(),
     onStartup: event(),
     onInstalled: event(),
     connectNative() {

@@ -18,7 +18,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: node --test test/legacy-alc.test.mjs test/print-pdf.test.mjs
+      - run: node --test test/legacy-alc.test.mjs test/print-pdf.test.mjs test/phone-tenko.test.mjs
 
   # SD 録画の切り出しの Worker (ingest/、別 workspace。直下の worker は wasm32 専用、ingest/api は native でも動く)。
   # デプロイは main への merge で .github/workflows/deploy.yml が本番へ出す (PR では --dry-run)。

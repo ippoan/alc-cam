@@ -4,7 +4,7 @@
 # シグナリング (cf-alc-signaling の /cam-room) は拡張が持ち、ここへは stdin/stdout の JSON で中継される。
 [package]
 name = "alc-cam-host"
-version = "0.5.27"
+version = "0.5.28"
 edition = "2021"
 publish = false
 
@@ -45,4 +45,16 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
+] }
+
+# 携帯で点呼のビーコン (`phone_tenko/win.rs`、0.5.28〜)。WinRT の BLE は Windows 10 以降なので、Windows 7 向けには入れない (`phone_tenko/off.rs`)
+[target.'cfg(all(windows, not(target_vendor = "win7")))'.dependencies]
+windows = { version = "0.62", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Radios",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+    "Win32_System_WinRT",
 ] }

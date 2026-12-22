@@ -119,6 +119,11 @@ pub enum In {
     /// プリンターの機種名と扱える形式を IPP の Get-Printer-Attributes で聞く (0.5.27〜。`print`)。`printer` は `print_pdf` と同じ規則。
     /// 答えは `printer_info` (繋がらない・読めないときも機種名 null・形式は空で返す) か、宛先が違えば `print_error`。config は要らない
     PrinterInfo { id: String, printer: String },
+    /// 携帯で点呼のビーコン (0.5.28〜。`phone_tenko`)。`value` (16 進 16 桁) を `until_ms` (この PC の unix ミリ秒) まで出し続け、
+    /// 受けた答えを 1 秒ごとに `heard`、止まった・出し直したを `state` で返す。差し替えも同じ。config は要らない (拡張がこのためだけに起動する)
+    Beacon { value: String, until_ms: u64 },
+    /// この PC で携帯で点呼が使えるか (0.5.28〜)。答えは `phone_tenko_status`。config は要らない
+    PhoneTenkoStatus { id: String },
 }
 
 fn default_true() -> bool {
@@ -190,6 +195,26 @@ pub struct LegacyAlcSkipped {
     pub reason: String,
 }
 
+/// 携帯の答え 1 つの、1 秒ぶんのまとめ (`heard`)。16 進はどれも小文字
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PhoneAnswer {
+    /// 受けたときに出していた値 (16 桁)
+    pub value: String,
+    /// 値を替えてから 15 秒の間は、その前の値も (前の値への答えかもしれない)
+    pub prev_value: Option<String>,
+    /// bit7 = 画面オン、bit0-6 = 電池 %
+    pub status: u8,
+    /// 8 桁
+    pub nonce: String,
+    /// 24 桁
+    pub mac: String,
+    pub count: u32,
+    /// 中央値 (dBm)
+    pub rssi: i32,
+    /// 最後に受けた時刻 (この PC の unix ミリ秒)
+    pub last_ms: u64,
+}
+
 /// host → 拡張
 // Windows 7 向けの host は idis_* の答えを作らない (`idis_off.rs`)
 #[cfg_attr(target_vendor = "win7", allow(dead_code))]
@@ -252,6 +277,12 @@ pub enum Out {
     /// `printer_info` の答え (0.5.27〜)。`model` は `printer-make-and-model` (分からなければ null)、`formats` は
     /// `document-format-supported` (分からなければ空)
     PrinterInfo { id: String, model: Option<String>, formats: Vec<String> },
+    /// 携帯で点呼 (0.5.28〜): 出している間、1 秒ごとに (答えが無ければ空で)
+    Heard { answers: Vec<PhoneAnswer> },
+    /// 携帯で点呼のビーコンが出ているか。変わったときだけ
+    State { on: bool, message: Option<String> },
+    /// `phone_tenko_status` の答え
+    PhoneTenkoStatus { id: String, supported: bool, message: Option<String> },
 }
 
 /// 1 通読む。stdin が閉じたら `Ok(None)` (= 拡張が閉じた。host は TEARDOWN して終わる)
@@ -315,6 +346,8 @@ mod tests {
         data.extend(frame(r#"{"type":"print_pdf","id":"p10","printer":"192.0.2.10","pdf_base64":"JVBERg==","protocol":"raw"}"#));
         data.extend(frame(r#"{"type":"printer_info","id":"i1","printer":"192.0.2.10:631"}"#));
         data.extend(frame(r#"{"type":"printer_info","id":"i2"}"#));
+        data.extend(frame(r#"{"type":"beacon","value":"0011223344556677","until_ms":1800000000000}"#));
+        data.extend(frame(r#"{"type":"phone_tenko_status","id":"s1"}"#));
         data.extend(frame(r#"{"type":"nope"}"#));
         let mut r = data.as_slice();
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into(), name: String::new() })));
@@ -399,6 +432,8 @@ mod tests {
         // printer_info (0.5.27〜): printer は必須
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::PrinterInfo { id: "i1".into(), printer: "192.0.2.10:631".into() })));
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
+        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Beacon { value: "0011223344556677".into(), until_ms: 1_800_000_000_000 })));
+        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::PhoneTenkoStatus { id: "s1".into() })));
         // 知らない type
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert_eq!(read(&mut r).unwrap(), None);
@@ -466,5 +501,21 @@ mod tests {
         let mut out = Vec::new();
         write(&mut out, &Out::PrinterInfo { id: "i2".into(), model: None, formats: vec![] }).unwrap();
         assert_eq!(&out[4..], br#"{"type":"printer_info","id":"i2","model":null,"formats":[]}"#);
+
+        let mut out = Vec::new();
+        let answers = vec![PhoneAnswer { value: "0a".into(), prev_value: None, status: 194, nonce: "0b".into(), mac: "0c".into(), count: 3, rssi: -51, last_ms: 5 }];
+        write(&mut out, &Out::Heard { answers }).unwrap();
+        assert_eq!(
+            &out[4..],
+            br#"{"type":"heard","answers":[{"value":"0a","prev_value":null,"status":194,"nonce":"0b","mac":"0c","count":3,"rssi":-51,"last_ms":5}]}"#
+        );
+
+        let mut out = Vec::new();
+        write(&mut out, &Out::State { on: true, message: None }).unwrap();
+        assert_eq!(&out[4..], br#"{"type":"state","on":true,"message":null}"#);
+
+        let mut out = Vec::new();
+        write(&mut out, &Out::PhoneTenkoStatus { id: "s1".into(), supported: false, message: Some("x".into()) }).unwrap();
+        assert_eq!(&out[4..], br#"{"type":"phone_tenko_status","id":"s1","supported":false,"message":"x"}"#);
     }
 }
