@@ -18,6 +18,9 @@
 | `{ type: 'legacy_alc_pick', dir }` | `{ ok: true, dir }` / `{ ok: false, error }` | 0.5.20〜 |
 | `{ type: 'print_pdf', printer, pdf_base64, job_name, sides, fit, protocol }` | `{ ok: true }` / `{ ok: false, error }` | 0.5.22〜 (`sides` は 0.5.23〜、`fit` は 0.5.24〜、`protocol` は 0.5.26〜) |
 | `{ type: 'printer_info', printer }` | `{ ok: true, model, formats }` / `{ ok: false, error }` | 0.5.27〜 |
+| `{ type: 'phone_tenko_status' }` | `{ ok: true, supported, message }` / `{ ok: false, error }` | 0.5.28〜 |
+
+このほか、`chrome.runtime.connect(拡張ID, { name: 'phone-tenko' })` でつなぎ続ける口が 1 つある (0.5.28〜。下の「`phone-tenko`」)。
 
 0.4.1 までの拡張は `cam_status` / `cam_control` に `{ ok: false }` を返す。拡張が無い・止まっているときは
 callback で `chrome.runtime.lastError` が立つ (呼び手は「拡張が見つかりません」として扱う)。
@@ -171,3 +174,55 @@ Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
   (画面は「機種が分からない」として扱う)。host が文字列でない値を返したら `model` は `null`、`formats` は文字列だけ残す
 - 15 秒答えが無ければ `{ ok: false, error }` (host はプリンターの答えを 10 秒まで待つ)。頼んだ画面のタブが閉じたら待たずに切る
 - 0.5.26 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.26 までの host は `{ ok: false, error: 'host が古いので使えません。host を更新してください' }`
+
+## `phone-tenko` (つなぎ続ける口、0.5.28〜)
+
+携帯で点呼 (Refs ippoan/alc-app#1237)。点呼の画面がつないでいる間だけ、拡張がこのためだけの host (カメラの host とは別のプロセス) を動かし、
+ビーコンを出し続けて、携帯の答えを返す。電波の中身と host の動きは `docs/host-protocol.md` の「携帯で点呼のビーコン」。
+
+```js
+const port = chrome.runtime.connect(拡張ID, { name: 'phone-tenko' });
+port.postMessage({ type: 'beacon', value: '0011223344556677', until_ms: 1800000000000 });
+```
+
+画面 → 拡張:
+
+- `{ type: 'beacon', value, until_ms }`: `value` は 16 進 16 桁、`until_ms` はこの PC の時計の unix ミリ秒 (サーバーとの時計のずれは画面が直す)。
+  差し替えも同じ形で送る。`until_ms` を過ぎると host が自分で止める。知らない `type` は捨てる
+
+拡張 → 画面:
+
+- `{ type: 'heard', answers }`: ビーコンが出ている間、1 秒に 1 回。答えが無ければ `answers: []`。1 件は次の形で、16 進はどれも小文字
+
+  | key | 型 | 中身 |
+  |---|---|---|
+  | `value` | string | 受けたときに出していた値 (16 桁) |
+  | `prev_value` | string \| null | 値を替えてから 15 秒の間だけ、その前の値。答えは前の値へのものかもしれないので、画面は 2 通りを試す |
+  | `status` | number | 答えの状態 1 バイト (0〜255。bit7 = 画面オン、bit0-6 = 電池 %) |
+  | `nonce` | string | 乱数 (8 桁) |
+  | `mac` | string | 署名 (24 桁)。拡張も host も検算しない |
+  | `count` | number | この 1 秒に受けた数 |
+  | `rssi` | number | その強さの中央値 (dBm) |
+  | `last_ms` | number | 最後に受けた時刻 (この PC の unix ミリ秒) |
+
+- `{ type: 'state', on, message }`: ビーコンが出ているか。変わったときだけ。`message` は日本語の理由か `null`
+  (値の期限切れ・Bluetooth がオフ・広告や受信の中断・スリープから戻った・値の形が違う 等)
+
+切れ方:
+
+- 画面が port を切る・閉じると、host も終わり、電波も止まる
+- origin が違う・port の名前が違うときは、何も返さずに切る (host は起動しない)
+- host が入っていない・落ちた・古い (0.5.27 まで) ときは、`{ type: 'state', on: false, message }` を送ってから切る。**つなぎ直すのは画面**
+  (間隔を空けること)。Bluetooth がオフになった等では切らず、host が 5 秒おきに出し直す
+- 画面を 2 つ開くと、host も 2 つ動く
+- 0.5.27 までの拡張はこの口を持たない (`onDisconnect` がすぐ来る)
+
+## `phone_tenko_status` (0.5.28〜)
+
+この PC で携帯で点呼が使えるかを 1 回だけ聞く。拡張はこのためだけに host を 1 回起動し、答えが来たら切る。
+
+- `supported: false`: Windows 7 向け (32 ビット) の host、Bluetooth が無い、BLE に対応していない。`message` に理由
+- `supported: true` で `message` があれば、いまは使えない理由 (Bluetooth がオフ)。無ければ `null`
+- 広告を実際に出せるかは、出してみるまで分からない (出せなければ `phone-tenko` の `state` で返る)
+- 0.5.27 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.27 までの host は `{ ok: false, error: 'host が古いので使えません。host を更新してください' }`。
+  10 秒答えが無ければ `{ ok: false, error }`

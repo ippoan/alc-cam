@@ -11,9 +11,10 @@
 //!                   `legacy_pick`。拡張がこれだけのために起動する)
 //!                   print_pdf   (PDF をプリンターへ IPP か LPR で送る。`print`。拡張がこれだけのために起動する)
 //!                   printer_info   (プリンターの機種名と扱える形式を IPP で聞く。`print`。拡張がこれだけのために起動する)
+//!                   beacon / phone_tenko_status   (携帯で点呼のビーコン。`phone_tenko`。点呼の画面がつながっている間、拡張がこのためだけに起動する)
 //!   拡張 ◀─stdout── ready / sdp_offer / camera / peer / log / update / restart
 //!                   idis_days / idis_hours / idis_progress / idis_done / idis_error / legacy_alc_files / legacy_alc_picked /
-//!                   legacy_alc_error / print_done / print_error / printer_info
+//!                   legacy_alc_error / print_done / print_error / printer_info / heard / state / phone_tenko_status
 //!
 //! 首振りは映像と同じ PeerConnection のデータチャネル `ptz` で見る側から直接届き、カメラの管理画面 (HTTP) へ送る
 //! (`ptz`。拡張は関わらない)。
@@ -67,6 +68,7 @@ mod legacy_pick;
 mod lock;
 mod native;
 mod peer;
+mod phone_tenko;
 mod pointer;
 mod print;
 mod ptz;
@@ -168,6 +170,8 @@ fn main() {
     // 印刷 (1 件ずつ別スレッド。送り終わるまで数十秒かかることがある)。送っている件数
     let (print_tx, print_rx) = mpsc::channel::<Out>();
     let mut printing = 0usize;
+    // 携帯で点呼のビーコン (最初の beacon で起動する)
+    let mut phone: Option<phone_tenko::Tenko> = None;
     // このカメラの録画の再生 (NVR のチャンネルのときだけ。config で決まる)
     let mut rec: Option<rec::Rec> = None;
 
@@ -181,7 +185,7 @@ fn main() {
             // ポインタが出ている間は、間引いた move と 3 秒の非表示を遅らせない
             (true, false) if pointer.is_active() => cam_pointer::MAX_RATE,
             // 録画の取り出し中は途中経過を遅らせない
-            (true, false) if pick.is_some() || printing > 0 || idis.as_ref().is_some_and(|i| i.is_busy()) => IDLE_WAIT_BUSY,
+            (true, false) if phone.is_some() || pick.is_some() || printing > 0 || idis.as_ref().is_some_and(|i| i.is_busy()) => IDLE_WAIT_BUSY,
             (true, false) => IDLE_WAIT,
         };
         let msg = match rx.recv_timeout(wait) {
@@ -298,6 +302,14 @@ fn main() {
                     let _ = tx.send(print::info(id, &printer));
                 });
             }
+            Some(Ok(In::Beacon { value, until_ms })) => {
+                let now = phone_tenko::Now::current();
+                phone.get_or_insert_with(|| phone_tenko::Tenko::new(now)).beacon(&value, until_ms, now).into_iter().for_each(&mut out)
+            }
+            Some(Ok(In::PhoneTenkoStatus { id })) => out(phone_tenko::status(id)),
+        }
+        if let Some(p) = &mut phone {
+            p.poll(phone_tenko::Now::current()).into_iter().for_each(&mut out);
         }
         while let Ok(m) = print_rx.try_recv() {
             printing -= 1;
