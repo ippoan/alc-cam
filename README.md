@@ -137,7 +137,8 @@ runner のユーザーに入れ、自己更新の書き換えを真似て `msiex
 どこで失敗しても今の版のまま動く (2 つ目の rename が失敗したら 1 つ目を戻す)。出る先は github.com と `*.githubusercontent.com` の https だけ
 (redirect 先も確かめる)。パネルの「host 更新」に拡張と host の版と結果が出る。
 
-CI の `windows` job は、PR と main では `ci` プロファイル (LTO なし・`codegen-units = 16`) で作り、タグ (Release) だけ `release`
+CI は Windows の host を 64 ビット (`host-x64` job) と 32 ビット・Windows 7 (`host-win7` job) で同時に作り、`windows` job がまとめて
+MSI を作って検査する。host は、PR と main では `ci` プロファイル (LTO なし・`codegen-units = 16`) で作り、タグ (Release) だけ `release`
 (LTO・`codegen-units = 1` で小さく) で作る。キャッシュは rust-cache (キーに profile) と、32 ビット・Windows 7 向けの
 `target-win7` (nightly の build-std の出力。target/ の外に分けて置く: 中に置くと std の build script を rust-cache が掃除で消し、
 毎回 std から作り直しになる)、それに nightly そのもの。nightly は
