@@ -7,6 +7,7 @@
 //! - 書く前にチップの種類を確かめ、違えば書かずに再起動だけさせる (警告デバイス等も USB の番号は同じ)
 //! - ポートが消えている瞬間に当たると開けないので、[`CONNECT_FOR`] の間は探し直して開き直す
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,11 +15,11 @@ use std::time::{Duration, Instant};
 use espflash::connection::{Connection, ResetAfterOperation, ResetBeforeOperation};
 use espflash::flasher::Flasher;
 use espflash::image_format::Segment;
-use espflash::target::{Chip, DefaultProgressCallback};
+use espflash::target::{Chip, ProgressCallbacks};
 use espflash::Error;
 use serialport::{FlowControl, SerialPortType, UsbPortInfo};
 
-use crate::native::Out;
+use crate::native::{FlashSeen, Out};
 
 /// Espressif のチップに内蔵の USB Serial/JTAG (C6 も S3 も同じ番号)
 const USB_ID: (u16, u16) = (0x303A, 0x1001);
@@ -36,6 +37,12 @@ const MAGIC: u8 = 0xE9;
 const CONNECT_FOR: Duration = Duration::from_secs(40);
 const RETRY_EVERY: Duration = Duration::from_millis(300);
 const DOWNLOAD_FOR: Duration = Duration::from_secs(60);
+/// [`check`] で見る間隔。中身が空の C6 は約 2.5 秒ごとに 0.2〜0.3 秒だけ消える (実測)
+const CHECK_EVERY: Duration = Duration::from_millis(50);
+/// 1 度も消えなければここで終わる
+const CHECK_STEADY: Duration = Duration::from_secs(4);
+/// 消えた端末があれば、繰り返すかをここまで見る
+const CHECK_FOR: Duration = Duration::from_secs(9);
 
 /// 書ける端末
 #[derive(Debug, PartialEq)]
@@ -67,24 +74,102 @@ impl From<String> for Failure {
 }
 
 /// `flash_device` の答え。`serial` は 2 台以上あるときに選ぶ USB のシリアル番号
-pub fn answer(id: String, target: &str, serial: Option<&str>) -> Out {
-    match flash(target, serial) {
+/// `out` には途中経過 (`flash_progress`) を渡す
+pub fn answer(id: String, target: &str, serial: Option<&str>, out: &dyn Fn(Out)) -> Out {
+    let progress = |stage, percent| out(Out::FlashProgress { id: id.clone(), stage, percent });
+    match flash(target, serial, &progress) {
         Ok(serial) => Out::FlashDone { id, serial },
         Err(Failure { message, devices }) => Out::FlashError { id, message, devices },
     }
 }
 
-fn flash(target: &str, serial: Option<&str>) -> Result<String, Failure> {
+/// 段階と、書いた割合 (%)
+type Progress<'a> = &'a dyn Fn(&'static str, u32);
+
+/// 書いた量を全体の割合に直して、変わったときだけ知らせる。espflash は区画ごとに 0 から数え、単位も決まっていないので、比で足す
+struct Written<'a> {
+    progress: Progress<'a>,
+    /// 区画の (書き込み先, 長さ)
+    parts: [(u32, usize); 2],
+    /// 済んだ区画の長さと、今の区画の (長さ, espflash の数える全体)
+    done: usize,
+    part: (usize, usize),
+    last: Option<u32>,
+}
+
+impl ProgressCallbacks for Written<'_> {
+    fn init(&mut self, addr: u32, total: usize) {
+        self.part = (self.parts.iter().find(|(a, _)| *a == addr).map_or(0, |(_, len)| *len), total.max(1));
+    }
+    fn update(&mut self, current: usize) {
+        let all: usize = self.parts.iter().map(|(_, len)| len).sum();
+        let (len, total) = self.part;
+        let percent = ((self.done + len * current.min(total) / total) * 100 / all.max(1)) as u32;
+        if self.last != Some(percent) {
+            self.last = Some(percent);
+            (self.progress)("write", percent);
+        }
+    }
+    fn verifying(&mut self) {}
+    fn finish(&mut self, _skipped: bool) {
+        self.done += self.part.0;
+        self.part = (0, 1);
+    }
+}
+
+/// `flash_check` の答え。一覧を見るだけでポートは開かない
+pub fn check(id: String) -> Out {
+    let start = Instant::now();
+    let mut watch = Watch::default();
+    loop {
+        watch.look(devices().into_iter().map(|(name, u)| u.serial_number.filter(|s| !s.is_empty()).unwrap_or(name)).collect());
+        let t = start.elapsed();
+        if t >= CHECK_FOR || (t >= CHECK_STEADY && watch.steady()) {
+            return Out::FlashDevices { id, devices: watch.result() };
+        }
+        thread::sleep(CHECK_EVERY);
+    }
+}
+
+/// 端末ごとの (今見えているか, 消えてまた現れた回数)
+#[derive(Default)]
+struct Watch(BTreeMap<String, (bool, u32)>);
+
+impl Watch {
+    fn look(&mut self, now: Vec<String>) {
+        for (id, (here, _)) in &mut self.0 {
+            *here &= now.contains(id);
+        }
+        for id in now {
+            let (here, back) = self.0.entry(id).or_insert((true, 0));
+            if !*here {
+                (*here, *back) = (true, *back + 1);
+            }
+        }
+    }
+    fn steady(&self) -> bool {
+        self.0.values().all(|&(here, back)| here && back == 0)
+    }
+    /// 1 回だけの出入りは、挿し直しや普通の再起動とみる。抜かれた物は入れない
+    fn result(self) -> Vec<FlashSeen> {
+        let seen = self.0.into_iter().map(|(serial, (here, back))| (here, FlashSeen { serial, blinking: back >= 2 }));
+        seen.filter(|(here, d)| *here || d.blinking).map(|(_, d)| d).collect()
+    }
+}
+
+fn flash(target: &str, serial: Option<&str>, progress: Progress) -> Result<String, Failure> {
     let target = TARGETS.iter().find(|t| t.name == target).ok_or_else(|| "この端末の書き直しには対応していません".to_string())?;
+    progress("download", 0);
     let boot = download(target.boot, NVS_ADDR)?;
     let main = download(target.main, MAIN_MAX)?;
     check_images(&boot, &main)?;
 
+    progress("search", 0);
     let (mut flasher, serial) = connect(target.chip, serial)?;
     flasher
         .write_bins_to_flash(
             &[Segment::new(0, &boot), Segment::new(MAIN_ADDR, &main)],
-            &mut DefaultProgressCallback,
+            &mut Written { progress, parts: [(0, boot.len()), (MAIN_ADDR, main.len())], done: 0, part: (0, 1), last: None },
         )
         .map_err(|e| format!("書き込みの途中で失敗しました。USB を挿し直して、もう一度やり直してください ({e})"))?;
     // 起動し直させる。失敗しても書き込みは済んでいるので、挿し直せば動く
@@ -219,7 +304,7 @@ mod tests {
 
     #[test]
     fn unknown_target_is_refused_before_anything() {
-        let Out::FlashError { id, message, devices } = answer("a".into(), "https://example.com/x.bin", None) else { panic!() };
+        let Out::FlashError { id, message, devices } = answer("a".into(), "https://example.com/x.bin", None, &|m| panic!("{m:?}")) else { panic!() };
         assert_eq!((id.as_str(), message.as_str(), devices.len()), ("a", "この端末の書き直しには対応していません", 0));
     }
 
@@ -251,11 +336,44 @@ mod tests {
         assert_eq!(several.devices, ["84:C7:BB:00:00:01", "84:C7:BB:00:00:02"]);
     }
 
+    #[test]
+    fn repeated_reconnects_are_told_from_a_replug() {
+        let mut w = Watch::default();
+        let all = ["empty", "ok", "replugged", "removed"];
+        let step = |w: &mut Watch, gone: &[&str]| w.look(all.iter().filter(|d| !gone.contains(d)).map(|d| d.to_string()).collect());
+        step(&mut w, &[]);
+        assert!(w.steady());
+        step(&mut w, &["empty", "replugged"]);
+        assert!(!w.steady());
+        step(&mut w, &["removed"]);
+        step(&mut w, &["empty", "removed"]);
+        step(&mut w, &["removed"]);
+        // 最後に消えている瞬間でも、空の端末は残る
+        step(&mut w, &["empty", "removed"]);
+        let seen = |serial: &str, blinking| FlashSeen { serial: serial.into(), blinking };
+        assert_eq!(w.result(), [seen("empty", true), seen("ok", false), seen("replugged", false)]);
+        assert!(Watch::default().steady());
+    }
+
+    #[test]
+    fn written_percent_covers_both_parts() {
+        let got = std::cell::RefCell::new(vec![]);
+        let progress = |stage: &'static str, p| got.borrow_mut().push((stage, p));
+        let mut w = Written { progress: &progress, parts: [(0, 100), (MAIN_ADDR, 900)], done: 0, part: (0, 1), last: None };
+        for (addr, total) in [(0, 2), (MAIN_ADDR, 9)] {
+            w.init(addr, total);
+            (1..=total).for_each(|i| w.update(i));
+            w.verifying();
+            w.finish(false);
+        }
+        assert_eq!(got.borrow().iter().map(|&(_, p)| p).collect::<Vec<_>>(), [5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+    }
+
     /// 本物の端末に書く (つないだ人だけが手で動かす): `FLASH_SERIAL=<USB のシリアル番号> cargo test -p alc-cam-host -- --ignored flash_real`
     #[test]
     #[ignore]
     fn flash_real_device() {
         let serial = std::env::var("FLASH_SERIAL").expect("FLASH_SERIAL");
-        assert_eq!(flash("station-c6", Some(&serial)), Ok(serial));
+        assert_eq!(flash("station-c6", Some(&serial), &|stage, percent| println!("{stage} {percent}%")), Ok(serial));
     }
 }

@@ -127,6 +127,8 @@ pub enum In {
         #[serde(default)]
         serial: Option<String>,
     },
+    /// つながっている USB の端末を数秒見て、`flash_devices` で返す (0.5.29〜)。ポートは開かないので、使用中でも取り合わない
+    FlashCheck { id: String },
     /// 携帯で点呼のビーコン (0.5.28〜。`phone_tenko`)。`value` (16 進 16 桁) を `until_ms` (この PC の unix ミリ秒) まで出し続け、
     /// 受けた答えを 1 秒ごとに `heard`、止まった・出し直したを `state` で返す。差し替えも同じ。config は要らない (拡張がこのためだけに起動する)
     Beacon { value: String, until_ms: u64 },
@@ -223,6 +225,13 @@ pub struct PhoneAnswer {
     pub last_ms: u64,
 }
 
+/// つながっている USB の端末。`blinking` は、つなぎ直しを繰り返している (中身が空か、書きかけで起動できない見込み)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FlashSeen {
+    pub serial: String,
+    pub blinking: bool,
+}
+
 /// host → 拡張
 // Windows 7 向けの host は idis_* の答えを作らない (`idis_off.rs`)
 #[cfg_attr(target_vendor = "win7", allow(dead_code))]
@@ -285,6 +294,10 @@ pub enum Out {
     /// `printer_info` の答え (0.5.27〜)。`model` は `printer-make-and-model` (分からなければ null)、`formats` は
     /// `document-format-supported` (分からなければ空)
     PrinterInfo { id: String, model: Option<String>, formats: Vec<String> },
+    /// `flash_check` の答え (0.5.29〜)
+    FlashDevices { id: String, devices: Vec<FlashSeen> },
+    /// `flash_device` の途中経過 (0.5.29〜)。`stage` は `download` / `search` / `write`、`percent` は `write` の間だけ数える
+    FlashProgress { id: String, stage: &'static str, percent: u32 },
     /// `flash_device` の答え (0.5.29〜): 書いて照合まで済んだ。`serial` は書いた端末の USB のシリアル番号
     FlashDone { id: String, serial: String },
     /// `devices` は、端末が 2 台以上あって選べなかったときの一覧 (USB のシリアル番号)。ほかの理由では空

@@ -26,7 +26,9 @@ process.stdin.on('data', (d) => {
     const n = buf.readUInt32LE();
     const m = JSON.parse(buf.subarray(4, 4 + n));
     buf = buf.subarray(4 + n);
+    if (m.type === 'flash_check') { out({ type: 'flash_devices', id: m.id, devices: [{ serial: 'AA:01', blinking: false }, { serial: 'AA:02', blinking: true }] }); continue; }
     if (m.type !== 'flash_device') continue;
+    out({ type: 'flash_progress', id: m.id, stage: 'write', percent: 40 });
     setTimeout(() => out(m.serial ? { type: 'flash_done', id: m.id, serial: m.serial } : { type: 'flash_error', id: m.id, message: '2 台以上つながっています', devices: ['AA:01', 'AA:02'] }), 2000);
   }
 });
@@ -62,16 +64,22 @@ try {
   // サイドパネルは Playwright で開けないので、同じページをタブで開き、送り主だけパネルの形 (tab なし) にするため background から押す
   const panel = await ctx.newPage();
   await panel.setViewportSize({ width: 380, height: 700 });
+  // パネルからの問い合わせは、送り主を tab なしにして background へ渡す (下の press と同じ)
+  await panel.exposeFunction('askBackground', (m) =>
+    sw.evaluate((x) => new Promise((r) => chrome.runtime.onMessage.dispatch(x, { id: chrome.runtime.id }, r)), m));
+  await panel.addInitScript(() => { chrome.runtime.sendMessage = (m) => globalThis.askBackground(m); });
   await panel.goto(`chrome-extension://${EXT_ID}/panel.html`);
   const press = async (label) => {
     const sent = panel.evaluate(() => new Promise((r) => {
-      chrome.runtime.sendMessage = async (m) => r(m);
+      const send = chrome.runtime.sendMessage;
+      chrome.runtime.sendMessage = async (m) => { chrome.runtime.sendMessage = send; r(m); };
       document.getElementById('recover-start').click();
     }));
     const msg = await sent;
     await sw.evaluate((m) => chrome.runtime.onMessage.dispatch(m, { id: chrome.runtime.id }, () => {}), msg);
     for (const p of [tab, popup]) await p.waitForURL(`chrome-extension://${EXT_ID}/flashing.html`, { timeout: 1500 });
     assert.equal(await panel.locator('#recover-start').isDisabled(), true);
+    await panel.waitForFunction(() => document.getElementById('recover-st').textContent.startsWith('書いています 40%'));
     if (process.env.SHOTS) {
       await tab.screenshot({ path: path.join(process.env.SHOTS, `flashing-${label}.png`) });
       await panel.screenshot({ path: path.join(process.env.SHOTS, `panel-running-${label}.png`) });
@@ -82,6 +90,7 @@ try {
     if (process.env.SHOTS) await panel.screenshot({ path: path.join(process.env.SHOTS, `panel-after-${label}.png`) });
     return panel.locator('#recover-st').textContent();
   };
+  await panel.waitForFunction(() => /AA:02\)\nつなぎ直し/.test(document.getElementById('recover-usb').textContent));
   assert.match(await press('several'), /2 台以上/);
   await panel.locator('#recover-serial').selectOption('AA:02');
   // 戻った画面はまた送ってくる

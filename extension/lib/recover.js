@@ -14,7 +14,7 @@ const TAB_SAVE_MS = 30_000;
 
 /** タブの番号 → 最後に送ってきた時刻 */
 const tabs = new Map();
-/** @type {null | {state: 'running' | 'done' | 'error', serial?: string, message?: string, devices?: string[]}} */
+/** @type {null | {state: 'running' | 'done' | 'error', stage?: string, percent?: number, serial?: string, message?: string, devices?: string[]}} */
 let job = null;
 
 const setJob = (j) => chrome.storage.session.set({ [RECOVER_KEY]: (job = j) });
@@ -43,7 +43,7 @@ export function notePwaTab(sender, now = Date.now()) {
 
 /**
  * 点呼の画面を退かして書く
- * @param {() => Promise<{ok: boolean, serial?: string, error?: string, devices?: string[]}>} flash
+ * @param {(onProgress: (stage: string, percent: number) => void) => Promise<{ok: boolean, serial?: string, error?: string, devices?: string[]}>} flash
  */
 export async function recover(flash) {
   await loaded;
@@ -59,7 +59,7 @@ export async function recover(flash) {
     // 退かしたタブは忘れる (戻った画面がまた送ってくる)
     for (const id of open) tabs.delete(id);
     await saveTabs();
-    r = await flash();
+    r = await flash((stage, percent) => setJob({ state: 'running', stage, percent }));
   } catch (e) {
     r = { ok: false, error: e.message };
   }

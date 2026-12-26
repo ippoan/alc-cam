@@ -35,6 +35,7 @@ button.small { padding: 0 8px; font-size: 12px; }
 #idis-hours th, #idis-hours td { border: 1px solid var(--line); padding: 0 4px; text-align: center; }
 #idis-hours th { color: var(--muted); font-weight: normal; }
 #idis-hours td.rec { background: var(--accent); color: var(--bg); cursor: pointer; }
+#recover-usb { white-space: pre-line; }
 #recover-st { overflow-wrap: anywhere; }
 #recover-start:disabled { opacity: .6; cursor: default; }
 #idis-fetch-st { overflow-wrap: anywhere; white-space: pre-line; }

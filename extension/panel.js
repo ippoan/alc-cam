@@ -139,7 +139,33 @@ $('recover-start').addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'recover', serial: (!sel.hidden && sel.value) || null });
 });
 
+let checking = false;
+
+/** つながっている端末を数秒見る (ポートは開かない) */
+async function checkUsb() {
+  if (checking) return;
+  checking = $('recover-check').disabled = true;
+  setStatus('recover-usb', ['調べています… (数秒)', '']);
+  const r = await chrome.runtime.sendMessage({ type: 'recover_check' }).catch((e) => ({ ok: false, error: e.message }));
+  checking = false;
+  $('recover-check').disabled = $('recover-start').disabled;
+  setStatus('recover-usb', usbLabel(r));
+}
+
+function usbLabel(r) {
+  if (!r?.ok) return [`調べられません: ${r?.error ?? '答えがありません'}`, 'warn'];
+  if (!r.devices.length) return ['端末が見つかりません', 'warn'];
+  const line = (d) => `見つかりました (${d.serial})${d.blinking ? '\nつなぎ直しを繰り返しています。中身が空か、壊れている見込みです。復旧してください' : '。USB は安定しています'}`;
+  return [r.devices.map(line).join('\n'), r.devices.some((d) => d.blinking) ? 'warn' : 'ok'];
+}
+
+$('recover-check').addEventListener('click', checkUsb);
+
+let wasRunning = false;
 function renderRecover(job) {
+  // 書き終わったら、起動できたかを見せる
+  if (wasRunning && job?.state !== 'running') checkUsb();
+  wasRunning = job?.state === 'running';
   const running = job?.state === 'running';
   $('recover-start').disabled = running;
   const sel = $('recover-serial');
@@ -150,12 +176,17 @@ function renderRecover(job) {
     sel.hidden = !devices.length;
   }
   sel.disabled = running;
-  if (running) return setStatus('recover-st', ['書き直しています… 端末の USB を抜かないでください', '']);
+  $('recover-check').disabled = running || checking;
+  if (running) {
+    const stage = { download: 'ファームを取っています', search: '端末を探しています', write: `書いています ${job.percent}%` }[job.stage] ?? '始めています';
+    return setStatus('recover-st', [`${stage}… 端末の USB を抜かないでください`, '']);
+  }
   if (job?.state === 'done') return setStatus('recover-st', [`書き直しました (${job.serial})`, 'ok']);
   setStatus('recover-st', job ? [`書き直せませんでした: ${job.message}`, 'warn'] : ['', '']);
 }
 
 renderRecover((await chrome.storage.session.get(RECOVER_KEY))[RECOVER_KEY]);
+if (!POPUP && !wasRunning) checkUsb();
 
 // ---- IDIS の NVR の録画 (0.5.8〜) ------------------------------------------------
 // 一覧 → 日を選ぶ → 時 × カメラの表 (録画のある枠を押すとその 1 時間を開始・終了に入れる) → 取り出し。

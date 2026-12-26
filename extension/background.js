@@ -798,7 +798,7 @@ let flashing = false;
  * USB の端末のファームを書き直す (0.5.29〜)。鍵と血圧計の登録は残る。画面が閉じても書き終えるまで待つ (途中で切ると起動しない端末が残る)。
  * 端末が 2 台以上あれば `devices` に USB のシリアル番号を返すので、`serial` で選んで頼み直す
  */
-async function flashDevice({ target, serial = null }) {
+async function flashDevice({ target, serial = null }, onProgress = () => {}) {
   if (!FLASH_TARGETS.includes(target)) return { ok: false, error: 'invalid_target' };
   if (serial !== null && (typeof serial !== 'string' || !/^[0-9A-Fa-f:]{1,40}$/.test(serial))) return { ok: false, error: 'invalid_serial' };
   if (flashing) return { ok: false, error: '書き込みの途中です。終わるまで待ってください' };
@@ -807,6 +807,7 @@ async function flashDevice({ target, serial = null }) {
     return await askHost(
       { type: 'flash_device', target, serial },
       (m) => {
+        if (m.type === 'flash_progress') onProgress(m.stage, m.percent);
         if (m.type === 'flash_done') return { ok: true, serial: m.serial };
         if (m.type === 'flash_error') return { ok: false, error: m.message, devices: m.devices ?? [] };
       },
@@ -816,6 +817,17 @@ async function flashDevice({ target, serial = null }) {
     flashing = false;
   }
 }
+
+// host は最大 9 秒見る
+const FLASH_CHECK_TIMEOUT_MS = 20_000;
+
+/** つながっている端末と、つなぎ直しを繰り返しているか。ポートは開かない (点呼の画面が使っていても見られる) */
+const checkDevices = () =>
+  askHost(
+    { type: 'flash_check' },
+    (m) => m.type === 'flash_devices' && { ok: true, devices: m.devices },
+    { timeoutMs: FLASH_CHECK_TIMEOUT_MS, timeoutError: 'host から答えがありません' },
+  );
 
 // ---- 携帯で点呼 --------------------------------------------------------------
 
@@ -887,7 +899,13 @@ reloadIfUpdatedOnDisk();
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'update_check') checkHostUpdate();
   // パネルから。途中経過と結果は storage.session の RECOVER_KEY
-  if (msg?.type === 'recover' && sender.id === chrome.runtime.id && !sender.tab) recover(() => flashDevice({ target: 'station-c6', serial: msg.serial ?? null }));
+  if (msg?.type === 'recover' && sender.id === chrome.runtime.id && !sender.tab) recover((onProgress) => flashDevice({ target: 'station-c6', serial: msg.serial ?? null }, onProgress));
+  if (msg?.type === 'recover_check' && sender.id === chrome.runtime.id && !sender.tab) {
+    checkDevices()
+      .then(sendResponse)
+      .catch((e) => sendResponse({ ok: false, error: e.message }));
+    return true;
+  }
   // パネル (この拡張のページ) からだけ。答えは非同期
   if (msg?.type === 'idis' && sender.id === chrome.runtime.id && !sender.tab) {
     idisRequest(msg)

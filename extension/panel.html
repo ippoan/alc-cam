@@ -37,7 +37,12 @@
   <section id="recover">
     <h2>Station C6 の復旧</h2>
     <p class="note">この PC につないだ Station C6 が動かないときに、ファームを書き直します (1 分ほど)。
-      開いている点呼の画面はいったん閉じ、終わると元に戻ります。端末の鍵と血圧計の登録は残ります。</p>
+      開いている点呼の画面はいったん閉じ、終わると元に戻ります。端末の鍵と血圧計の登録は残ります。
+      Station C6 ではない ESP32-C6 の機器は、先に抜いてください (上書きされます)。</p>
+    <div class="row">
+      <span id="recover-usb"></span>
+      <button id="recover-check" class="small" type="button">調べ直す</button>
+    </div>
     <div class="row">
       <select id="recover-serial" hidden></select>
       <button id="recover-start" type="button">Station C6 を復旧</button>

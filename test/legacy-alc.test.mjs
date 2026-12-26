@@ -526,6 +526,9 @@ test('パネルの復旧: 点呼の画面を退かしてから書き、結果を
   await settle();
   assert.equal(ports.length, 1);
   assert.equal(reloads, before);
+  ports[0].onMessage.emit({ type: 'flash_progress', id, stage: 'write', percent: 40 });
+  await settle();
+  assert.deepEqual(session.recover, { state: 'running', stage: 'write', percent: 40 });
   ports[0].onMessage.emit({ type: 'flash_done', id, serial: 'AA:01' });
   await settle();
   assert.deepEqual(session.recover, { state: 'done', serial: 'AA:01' });
@@ -549,6 +552,19 @@ test('パネルの復旧: 2 台以上なら番号の一覧を残し、選んだ�
   await settle();
   assert.equal(session.recover.state, 'error');
   assert.match(session.recover.message, /not found/);
+});
+
+test('パネルの復旧: つながっている端末を host に聞いて返す。パネル以外には答えない', async () => {
+  const devices = [{ serial: 'AA:01', blinking: true }];
+  const answer = new Promise((resolve) => chrome.runtime.onMessage.emit({ type: 'recover_check' }, { id: 'test' }, resolve));
+  await tick();
+  const { id, ...sent } = ports[0].sent[0];
+  assert.deepEqual(sent, { type: 'flash_check' });
+  ports[0].onMessage.emit({ type: 'flash_devices', id, devices });
+  assert.deepEqual(await answer, { ok: true, devices });
+  assert.equal(ports[0].closed, 1);
+  chrome.runtime.onMessage.emit({ type: 'recover_check' }, { id: 'test', tab: { id: 1 } }, () => {});
+  assert.equal(ports.length, 1);
 });
 
 test('パネルの復旧: パネル以外 (タブの中のページ・ほかの拡張) からは始めない', async () => {
