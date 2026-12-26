@@ -172,8 +172,8 @@ async function checkUsb() {
 function usbLabel(r) {
   if (!r?.ok) return [`調べられません: ${r?.error ?? '答えがありません'}`, 'warn'];
   if (!r.devices.length) return ['端末が見つかりません', 'warn'];
-  const line = (d) => `見つかりました (${d.serial})${d.blinking ? '\nつなぎ直しを繰り返しています。中身が空か、壊れている見込みです。復旧してください' : '。USB は安定しています'}`;
-  return [r.devices.map(line).join('\n'), r.devices.some((d) => d.blinking) ? 'warn' : 'ok'];
+  const line = (d) => `見つかりました (${d.serial})${d.blinking ? '\nつなぎ直しを繰り返しています。中身が空か、壊れている見込みです。復旧してください' : '。USB は切れていません。動いているかは「診断」で分かります'}`;
+  return [r.devices.map(line).join('\n'), r.devices.some((d) => d.blinking) ? 'warn' : ''];
 }
 
 $('recover-check').addEventListener('click', checkUsb);
@@ -181,7 +181,11 @@ $('recover-check').addEventListener('click', checkUsb);
 let wasRunning = false;
 function renderRecover(job) {
   // 書き終わったら、起動できたかを見せる
-  if (wasRunning && job?.state !== 'running') checkUsb();
+  if (wasRunning && job?.state !== 'running') {
+    // 答えない端末に「見つかりました」と並べて食い違わせない (診断の文言だけにする)
+    if (job?.kind === 'diag' && job.state === 'error') setStatus('recover-usb', ['', '']);
+    else checkUsb();
+  }
   wasRunning = job?.state === 'running';
   const running = job?.state === 'running';
   $('recover-start').disabled = $('recover-diag').disabled = running;

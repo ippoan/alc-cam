@@ -50,19 +50,23 @@ fn talk(serial: Option<&str>) -> Result<(String, String), Failure> {
     let mut last = "端末が見つかりません。PC 側の USB の口につないでいるか確かめてください".to_string();
     // 起動の途中で USB が切れたら開き直す。再起動させるのは 1 回だけ (何度もさせると終わらない)
     let mut restarted = false;
+    let mut opened = false;
     while Instant::now() < until {
         if let Some((name, usb)) = choose(devices(), serial.as_deref())? {
             let found = usb.serial_number.unwrap_or_default();
             if !found.is_empty() {
                 serial = Some(found.clone());
             }
-            match serialport::new(&name, 115_200).flow_control(FlowControl::None).timeout(Duration::from_millis(100)).open() {
-                Ok(mut port) => match session(&mut *port, &mut text, &mut restarted, until) {
-                    Ok(true) => return Ok((found, String::from_utf8_lossy(&text).into_owned())),
-                    _ => last = NO_ANSWER.into(),
-                },
+            match serialport::new(&name, 115_200).flow_control(FlowControl::None).dtr_on_open(false).timeout(Duration::from_millis(100)).open() {
+                Ok(mut port) => {
+                    opened = true;
+                    match session(&mut *port, &mut text, &mut restarted, until) {
+                        Ok(true) => return Ok((found, String::from_utf8_lossy(&text).into_owned())),
+                        _ => last = NO_ANSWER.into(),
+                    }
+                }
                 // 1 度は開けたのに今は無い = つなぎ直しの途中。「答えない」のほうを残す
-                Err(_) if restarted => {}
+                Err(_) if opened => {}
                 Err(e) => last = format!("端末のポートを開けません。点呼の画面など、端末を使っている画面を閉じてください ({e})"),
             }
         }
@@ -75,16 +79,23 @@ const NO_ANSWER: &str = "端末が答えません。中身が空か、壊れて�
 
 /// 1 回つないで聞く。名乗りが返らなければ `Ok(false)`、USB が切れたら `Err`
 fn session(port: &mut dyn SerialPort, text: &mut Vec<u8>, restarted: &mut bool, until: Instant) -> io::Result<bool> {
+    let answers = |t: &str| line(t, "DEVICE ").is_some();
     if !*restarted {
+        // 答えた端末だけ再起動させる。中身が空の端末は USB が切れ続けていて、再起動の合図の途中で切れると
+        // 合図が出たまま固まる (USB だけつながって見える。0.5.30 の実機)
+        if !read_until(port, text, until, Some("DEVICE"), answers)? {
+            return Ok(false);
+        }
+        *restarted = true;
         // USB Serial/JTAG の再起動 (espflash の書いた後と同じ順)
         port.write_data_terminal_ready(false)?;
         port.write_request_to_send(true)?;
         thread::sleep(Duration::from_millis(100));
-        *restarted = true;
         text.clear();
-        port.write_request_to_send(false)?;
     }
-    if !read_until(port, text, until, Some("DEVICE"), |t| line(t, "DEVICE ").is_some())? {
+    // 途中で切れて開き直したときも、合図を必ず下ろす
+    port.write_request_to_send(false)?;
+    if !read_until(port, text, until, Some("DEVICE"), answers)? {
         return Ok(false);
     }
     // NFC が使えるようになり、血圧計の登録も分かれば早く終わる
