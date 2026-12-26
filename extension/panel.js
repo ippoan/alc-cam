@@ -4,7 +4,7 @@
 //   状態 (session) を background が書く → ここで storage.onChanged を見て描く
 
 import { IDIS_KEY } from './lib/idis.js';
-import { DEFAULTS, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
+import { DEFAULTS, RECOVER_KEY, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
 
 // サイドパネルの無い Chrome (Windows 7 の Chrome 109) では吹き出しで出る (background.js の setPopup)。見た目は panel.css の html.popup
 const POPUP = !chrome.sidePanel;
@@ -122,12 +122,40 @@ setInterval(() => lastStatus && setStatus('st-token', tokenLabel(lastStatus.toke
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'session' && changes[STATUS_KEY]) renderStatus(changes[STATUS_KEY].newValue);
   if (area === 'session' && changes[IDIS_KEY]) renderIdisJob(changes[IDIS_KEY].newValue);
+  if (area === 'session' && changes[RECOVER_KEY]) renderRecover(changes[RECOVER_KEY].newValue);
   if (area === 'local' && changes.enabled) renderToggle(changes.enabled.newValue ?? DEFAULTS.enabled);
 });
 
 const initial = await loadSettings();
 renderToggle(initial.enabled);
 renderStatus((await chrome.storage.session.get(STATUS_KEY))[STATUS_KEY]);
+
+// ---- Station C6 の復旧 (0.5.29〜) ----------------------------------------------
+// 端末が 2 台以上あると host が書かずに番号の一覧を返すので、選んでもう一度押してもらう
+
+$('recover-start').addEventListener('click', () => {
+  $('recover-start').disabled = true;
+  const sel = $('recover-serial');
+  chrome.runtime.sendMessage({ type: 'recover', serial: (!sel.hidden && sel.value) || null });
+});
+
+function renderRecover(job) {
+  const running = job?.state === 'running';
+  $('recover-start').disabled = running;
+  const sel = $('recover-serial');
+  // 書いている間は選んだ物を見せたままにする
+  if (!running) {
+    const devices = job?.devices ?? [];
+    sel.replaceChildren(...devices.map((d) => new Option(d, d)));
+    sel.hidden = !devices.length;
+  }
+  sel.disabled = running;
+  if (running) return setStatus('recover-st', ['書き直しています… 端末の USB を抜かないでください', '']);
+  if (job?.state === 'done') return setStatus('recover-st', [`書き直しました (${job.serial})`, 'ok']);
+  setStatus('recover-st', job ? [`書き直せませんでした: ${job.message}`, 'warn'] : ['', '']);
+}
+
+renderRecover((await chrome.storage.session.get(RECOVER_KEY))[RECOVER_KEY]);
 
 // ---- IDIS の NVR の録画 (0.5.8〜) ------------------------------------------------
 // 一覧 → 日を選ぶ → 時 × カメラの表 (録画のある枠を押すとその 1 時間を開始・終了に入れる) → 取り出し。

@@ -53,6 +53,7 @@
 //
 // 端末の復旧 (0.5.29〜): {type:'flash_device', target, serial} で、USB の端末のファームを host に書き直させる (中身が空・書きかけの端末は
 // ブラウザから書けない)。ファームは host が公開中の物を取る。docs/extension-messages.md
+// パネルの「Station C6 を復旧」は、点呼の画面を退かしてから同じ物を頼む。lib/recover.js
 //
 // 携帯で点呼 (0.5.28〜): 点呼の画面が port 'phone-tenko' でつないでいる間だけ、このためだけの host がビーコンを出す。lib/phone-tenko.js
 //
@@ -65,6 +66,7 @@
 import { HOST_NAME, Host } from './lib/host.js';
 import { idisInit, idisRequest } from './lib/idis.js';
 import { connectPhoneTenko } from './lib/phone-tenko.js';
+import { notePwaTab, recover } from './lib/recover.js';
 import { CamRoom } from './lib/signaling.js';
 import { CONTROL_ACTIONS, fetchMine, fromPwa, parsePointerMessage, parseTokenMessage, printerAddr, redactRtsp, rtspUrl, tokenSub } from './lib/config.js';
 import { LEGACY_KEYS, LEGACY_PASSWORD_KEY, PASSWORDS_KEY, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
@@ -397,6 +399,8 @@ function reportUpdate(msg) {
 // `now`: host がたった今入れ替えた (host が見る人を数えて決めたこと、または強制) ので待たない。版が同じでも読み込み直す
 // (manifest を Chrome の版に合わせて書き換えた。host は違うときだけ書き換えるので、読み込み直しは 1 回で終わる)
 async function reloadIfUpdatedOnDisk(now = false) {
+  // 端末に書いている間は読み込み直さない (host が途中で終わる)。次の alarm で拾う
+  if (flashing) return;
   try {
     const disk = await (await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' })).json();
     if (!now && (disk.version === chrome.runtime.getManifest().version || viewerCount())) return;
@@ -834,6 +838,7 @@ async function onExternal(msg, sender) {
     return { ok: true };
   }
   if (!fromPwa(sender)) return { ok: false, error: 'origin' };
+  notePwaTab(sender);
   if (msg?.type === 'cam_pointer') {
     const p = parsePointerMessage(msg, sender);
     return p ? { ok: true, via: sendPointer(p.viewerId, p.pointer) } : { ok: false, error: 'pointer' };
@@ -881,6 +886,8 @@ reloadIfUpdatedOnDisk();
 });
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'update_check') checkHostUpdate();
+  // パネルから。途中経過と結果は storage.session の RECOVER_KEY
+  if (msg?.type === 'recover' && sender.id === chrome.runtime.id && !sender.tab) recover(() => flashDevice({ target: 'station-c6', serial: msg.serial ?? null }));
   // パネル (この拡張のページ) からだけ。答えは非同期
   if (msg?.type === 'idis' && sender.id === chrome.runtime.id && !sender.tab) {
     idisRequest(msg)

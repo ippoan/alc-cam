@@ -24,6 +24,8 @@ export const DEFAULTS = {
 };
 
 export const STATUS_KEY = 'status';
+// パネルの「Station C6 を復旧」の途中経過と結果 (0.5.29〜、lib/recover.js)
+export const RECOVER_KEY = 'recover';
 // カメラ id → RTSP のパスワード (0.5.0〜)。0.4.x の 1 台ぶん (rtspPassword) は拡張の読み込み直しで session ごと消える
 export const PASSWORDS_KEY = 'rtspPasswords';
 export const LEGACY_PASSWORD_KEY = 'rtspPassword';
