@@ -119,6 +119,14 @@ pub enum In {
     /// プリンターの機種名と扱える形式を IPP の Get-Printer-Attributes で聞く (0.5.27〜。`print`)。`printer` は `print_pdf` と同じ規則。
     /// 答えは `printer_info` (繋がらない・読めないときも機種名 null・形式は空で返す) か、宛先が違えば `print_error`。config は要らない
     PrinterInfo { id: String, printer: String },
+    /// USB の端末のファームを書き直す (0.5.29〜。`flash`)。`target` は端末の種類 (`station-c6`)、`serial` は端末が 2 台以上あるときに
+    /// 選ぶ USB のシリアル番号。答えは `flash_done` か `flash_error`。config は要らない (拡張がこのためだけに起動する)
+    FlashDevice {
+        id: String,
+        target: String,
+        #[serde(default)]
+        serial: Option<String>,
+    },
     /// 携帯で点呼のビーコン (0.5.28〜。`phone_tenko`)。`value` (16 進 16 桁) を `until_ms` (この PC の unix ミリ秒) まで出し続け、
     /// 受けた答えを 1 秒ごとに `heard`、止まった・出し直したを `state` で返す。差し替えも同じ。config は要らない (拡張がこのためだけに起動する)
     Beacon { value: String, until_ms: u64 },
@@ -277,6 +285,10 @@ pub enum Out {
     /// `printer_info` の答え (0.5.27〜)。`model` は `printer-make-and-model` (分からなければ null)、`formats` は
     /// `document-format-supported` (分からなければ空)
     PrinterInfo { id: String, model: Option<String>, formats: Vec<String> },
+    /// `flash_device` の答え (0.5.29〜): 書いて照合まで済んだ。`serial` は書いた端末の USB のシリアル番号
+    FlashDone { id: String, serial: String },
+    /// `devices` は、端末が 2 台以上あって選べなかったときの一覧 (USB のシリアル番号)。ほかの理由では空
+    FlashError { id: String, message: String, devices: Vec<String> },
     /// 携帯で点呼 (0.5.28〜): 出している間、1 秒ごとに (答えが無ければ空で)
     Heard { answers: Vec<PhoneAnswer> },
     /// 携帯で点呼のビーコンが出ているか。変わったときだけ

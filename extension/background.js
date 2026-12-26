@@ -51,6 +51,9 @@
 // このためだけに host を起動して PDF を IPP (か LPR) でプリンターへ送らせる。docs/extension-messages.md
 // 機種名 (0.5.27〜): {type:'printer_info', printer} で、host にプリンターの機種名と扱える形式を IPP で聞かせる。docs/extension-messages.md
 //
+// 端末の復旧 (0.5.29〜): {type:'flash_device', target, serial} で、USB の端末のファームを host に書き直させる (中身が空・書きかけの端末は
+// ブラウザから書けない)。ファームは host が公開中の物を取る。docs/extension-messages.md
+//
 // 携帯で点呼 (0.5.28〜): 点呼の画面が port 'phone-tenko' でつないでいる間だけ、このためだけの host がビーコンを出す。lib/phone-tenko.js
 //
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
@@ -779,6 +782,37 @@ async function printerInfo(msg, tabId) {
   );
 }
 
+// ---- 端末の復旧 --------------------------------------------------------------
+
+// host はファームを取るのに最大 60 秒 × 2、端末を探すのに 40 秒、書くのに 30 秒ほどかける
+const FLASH_TIMEOUT_MS = 240_000;
+const FLASH_TARGETS = ['station-c6'];
+/** 書いている最中 (同時に 2 つ起動すると、同じ端末を取り合う) */
+let flashing = false;
+
+/**
+ * USB の端末のファームを書き直す (0.5.29〜)。鍵と血圧計の登録は残る。画面が閉じても書き終えるまで待つ (途中で切ると起動しない端末が残る)。
+ * 端末が 2 台以上あれば `devices` に USB のシリアル番号を返すので、`serial` で選んで頼み直す
+ */
+async function flashDevice({ target, serial = null }) {
+  if (!FLASH_TARGETS.includes(target)) return { ok: false, error: 'invalid_target' };
+  if (serial !== null && (typeof serial !== 'string' || !/^[0-9A-Fa-f:]{1,40}$/.test(serial))) return { ok: false, error: 'invalid_serial' };
+  if (flashing) return { ok: false, error: '書き込みの途中です。終わるまで待ってください' };
+  flashing = true;
+  try {
+    return await askHost(
+      { type: 'flash_device', target, serial },
+      (m) => {
+        if (m.type === 'flash_done') return { ok: true, serial: m.serial };
+        if (m.type === 'flash_error') return { ok: false, error: m.message, devices: m.devices ?? [] };
+      },
+      { timeoutMs: FLASH_TIMEOUT_MS, timeoutError: '書き込みが終わりませんでした。USB を挿し直して、もう一度やり直してください' },
+    );
+  } finally {
+    flashing = false;
+  }
+}
+
 // ---- 携帯で点呼 --------------------------------------------------------------
 
 const PHONE_TENKO_STATUS_TIMEOUT_MS = 10_000;
@@ -808,6 +842,7 @@ async function onExternal(msg, sender) {
   if (msg?.type === 'legacy_alc_pick') return pickLegacyAlc(msg.dir, sender.tab?.id);
   if (msg?.type === 'print_pdf') return printPdf(msg);
   if (msg?.type === 'printer_info') return printerInfo(msg, sender.tab?.id);
+  if (msg?.type === 'flash_device') return flashDevice(msg);
   if (msg?.type === 'phone_tenko_status') return phoneTenkoStatus(sender.tab?.id);
   if (msg?.type === 'cam_status') return { ok: true, status: await snapshot() };
   // IDIS の NVR の録画 (0.5.9〜。パネルの欄と同じ idisRequest)。Windows 7 (サイドパネルの無い Chrome) では使わない

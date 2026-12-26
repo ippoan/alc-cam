@@ -18,6 +18,7 @@
 | `{ type: 'legacy_alc_pick', dir }` | `{ ok: true, dir }` / `{ ok: false, error }` | 0.5.20〜 |
 | `{ type: 'print_pdf', printer, pdf_base64, job_name, sides, fit, protocol }` | `{ ok: true }` / `{ ok: false, error }` | 0.5.22〜 (`sides` は 0.5.23〜、`fit` は 0.5.24〜、`protocol` は 0.5.26〜) |
 | `{ type: 'printer_info', printer }` | `{ ok: true, model, formats }` / `{ ok: false, error }` | 0.5.27〜 |
+| `{ type: 'flash_device', target, serial }` | `{ ok: true, serial }` / `{ ok: false, error, devices? }` | 0.5.29〜 |
 | `{ type: 'phone_tenko_status' }` | `{ ok: true, supported, message }` / `{ ok: false, error }` | 0.5.28〜 |
 
 このほか、`chrome.runtime.connect(拡張ID, { name: 'phone-tenko' })` でつなぎ続ける口が 1 つある (0.5.28〜。下の「`phone-tenko`」)。
@@ -174,6 +175,20 @@ Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
   (画面は「機種が分からない」として扱う)。host が文字列でない値を返したら `model` は `null`、`formats` は文字列だけ残す
 - 15 秒答えが無ければ `{ ok: false, error }` (host はプリンターの答えを 10 秒まで待つ)。頼んだ画面のタブが閉じたら待たずに切る
 - 0.5.26 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.26 までの host は `{ ok: false, error: 'host が古いので使えません。host を更新してください' }`
+
+## `flash_device` (0.5.29〜)
+
+USB の端末のファームを書き直す (復旧)。中身が空の端末・書き込みの途中で切れた端末は、起動に失敗して USB のポートが数秒ごとに消えるので、
+ブラウザ (Web Serial) からは書けない。拡張はこのためだけに host を 1 回起動し、host が公開中のファームを取って書く。
+
+- `target` は端末の種類。いまは `'station-c6'` (ESP32-C6 の Station C6) だけ。ほかは host を起動せずに `{ ok: false, error: 'invalid_target' }`。
+  **ファームの URL は受けない** (host の表に固定)
+- 端末の鍵と血圧計の登録は残る (その領域には書かない)。チップの種類が違えば書かずに `{ ok: false, error }`
+- 端末が 2 台以上つながっていれば `{ ok: false, error, devices }`。`devices` は USB のシリアル番号の配列で、`serial` に入れて頼み直す
+- 頼む前に、画面が掴んでいるその端末のポートを放すこと (掴んだままだと host が開けない)
+- 30 秒〜1 分かかる。240 秒答えが無ければ `{ ok: false, error }`。頼んだ画面のタブが閉じても書き終えるまで待つ
+- 書いている間に重ねて頼むと `{ ok: false, error }`
+- 0.5.28 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.28 までの host は `{ ok: false, error: 'host が古いので使えません。host を更新してください' }`
 
 ## `phone-tenko` (つなぎ続ける口、0.5.28〜)
 

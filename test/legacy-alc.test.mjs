@@ -1,4 +1,4 @@
-// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'})・印刷の口 ({type:'print_pdf'}・{type:'printer_info'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
+// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'})・印刷の口 ({type:'print_pdf'}・{type:'printer_info'})・端末の復旧の口 ({type:'flash_device'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
 //
 //   node --test test/legacy-alc.test.mjs      (npm install は要らない)
 //
@@ -440,5 +440,55 @@ test('機種名: 宛先が違えば host を起動せず invalid_printer', async
 
 test('機種名: alc の画面以外からは受けない', async () => {
   assert.deepEqual(await ask({ type: 'printer_info', printer: '192.168.1.20' }, 'https://example.com'), { ok: false, error: 'origin' });
+  assert.equal(ports.length, 0);
+});
+
+// ---- 端末の復旧 ({type:'flash_device'}、0.5.29〜) ----
+
+test('復旧: host に 1 通送り、書き終わったら端末の番号を返して切る', async () => {
+  const answer = ask({ type: 'flash_device', target: 'station-c6' });
+  await tick();
+  const [port] = ports;
+  const [{ id, ...sent }] = port.sent;
+  assert.deepEqual(sent, { type: 'flash_device', target: 'station-c6', serial: null });
+  // 書いている間の 2 つ目は host を起動せずに断る
+  assert.equal((await ask({ type: 'flash_device', target: 'station-c6' })).ok, false);
+  assert.equal(ports.length, 1);
+  port.onMessage.emit({ type: 'flash_done', id, serial: '84:C7:BB:00:00:01' });
+  assert.deepEqual(await answer, { ok: true, serial: '84:C7:BB:00:00:01' });
+  assert.equal(port.closed, 1);
+});
+
+test('復旧: 2 台以上あれば番号の一覧を返し、選んだ番号で頼み直せる', async () => {
+  const first = ask({ type: 'flash_device', target: 'station-c6' });
+  await tick();
+  const devices = ['84:C7:BB:00:00:01', '84:C7:BB:00:00:02'];
+  ports[0].onMessage.emit({ type: 'flash_error', id: ports[0].sent[0].id, message: '2 台以上', devices });
+  assert.deepEqual(await first, { ok: false, error: '2 台以上', devices });
+  const second = ask({ type: 'flash_device', target: 'station-c6', serial: devices[1] });
+  await tick();
+  assert.equal(ports[1].sent[0].serial, devices[1]);
+  ports[1].onMessage.emit({ type: 'flash_done', id: ports[1].sent[0].id, serial: devices[1] });
+  assert.equal((await second).ok, true);
+});
+
+test('復旧: 書いている途中で画面のタブが閉じても切らない', async () => {
+  const answer = ask({ type: 'flash_device', target: 'station-c6' });
+  await tick();
+  chrome.tabs.onRemoved.emit(7);
+  await tick();
+  assert.equal(ports[0].closed, 0);
+  ports[0].onMessage.emit({ type: 'flash_done', id: ports[0].sent[0].id, serial: 'a' });
+  assert.equal((await answer).ok, true);
+});
+
+test('復旧: 知らない端末・崩れた番号・alc の画面以外では host を起動しない', async () => {
+  for (const target of [undefined, '', 'cores3', 'https://example.com/x.bin']) {
+    assert.deepEqual(await ask({ type: 'flash_device', target }), { ok: false, error: 'invalid_target' });
+  }
+  for (const serial of [5, '', '../x', 'COM3 --x']) {
+    assert.deepEqual(await ask({ type: 'flash_device', target: 'station-c6', serial }), { ok: false, error: 'invalid_serial' });
+  }
+  assert.deepEqual(await ask({ type: 'flash_device', target: 'station-c6' }, 'https://example.com'), { ok: false, error: 'origin' });
   assert.equal(ports.length, 0);
 });

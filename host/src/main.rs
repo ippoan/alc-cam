@@ -11,10 +11,11 @@
 //!                   `legacy_pick`。拡張がこれだけのために起動する)
 //!                   print_pdf   (PDF をプリンターへ IPP か LPR で送る。`print`。拡張がこれだけのために起動する)
 //!                   printer_info   (プリンターの機種名と扱える形式を IPP で聞く。`print`。拡張がこれだけのために起動する)
+//!                   flash_device   (USB の端末のファームを書き直す。`flash`。拡張がこれだけのために起動する)
 //!                   beacon / phone_tenko_status   (携帯で点呼のビーコン。`phone_tenko`。点呼の画面がつながっている間、拡張がこのためだけに起動する)
 //!   拡張 ◀─stdout── ready / sdp_offer / camera / peer / log / update / restart
 //!                   idis_days / idis_hours / idis_progress / idis_done / idis_error / legacy_alc_files / legacy_alc_picked /
-//!                   legacy_alc_error / print_done / print_error / printer_info / heard / state / phone_tenko_status
+//!                   legacy_alc_error / print_done / print_error / printer_info / flash_done / flash_error / heard / state / phone_tenko_status
 //!
 //! 首振りは映像と同じ PeerConnection のデータチャネル `ptz` で見る側から直接届き、カメラの管理画面 (HTTP) へ送る
 //! (`ptz`。拡張は関わらない)。
@@ -62,6 +63,7 @@ mod rec_sd;
 #[cfg(all(test, not(target_vendor = "win7")))]
 #[path = "../../crates/cam-idis/tests/fake/mod.rs"]
 mod fake_nvr;
+mod flash;
 // 旧アルコール検知機のファイル (0.5.18〜)。使うのは Windows 7 の PC なので、どの向けにも入れる
 mod legacy_alc;
 mod legacy_pick;
@@ -300,6 +302,14 @@ fn main() {
                 let tx = print_tx.clone();
                 thread::spawn(move || {
                     let _ = tx.send(print::info(id, &printer));
+                });
+            }
+            // 書き直しは 1 分ほどかかるので、印刷と同じく別スレッド
+            Some(Ok(In::FlashDevice { id, target, serial })) => {
+                printing += 1;
+                let tx = print_tx.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(flash::answer(id, &target, serial.as_deref()));
                 });
             }
             Some(Ok(In::Beacon { value, until_ms })) => {
