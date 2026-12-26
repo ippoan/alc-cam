@@ -246,6 +246,8 @@ pub struct DiagReport {
     pub bp_enabled: Option<bool>,
     /// 記録に残っている、直近の異常な再起動の理由
     pub crash: Option<String>,
+    /// 起動の区切りが記録に残っていた。false なら、`crash` が null でも異常な再起動が無かったとは言えない
+    pub boot_log: bool,
 }
 
 /// つながっている USB の端末。`blinking` は、つなぎ直しを繰り返している (中身が空か、書きかけで起動できない見込み)
