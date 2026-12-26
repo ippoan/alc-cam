@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # タグ (Release) は release (LTO・1 本の codegen で小さく)。PR / main は確かめるだけなので速い ci (Cargo.toml)
+  PROFILE: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'ci' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -64,29 +68,31 @@ jobs:
         run: cargo test --locked --workspace
       - run: cargo install -q worker-build@0.8.7 && worker-build --release
 
-  windows:
+  # Windows の host は 64 ビットと 32 ビット (Windows 7) を別のジョブで同時に作り、windows がまとめて MSI と Release にする
+  host-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # キーに profile を入れる (rust-cache はキーが当たると保存し直さないので、ci と release の出力を別に持つ)
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.PROFILE }}
+      - run: cargo build --profile ${{ env.PROFILE }} -p alc-cam-host
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-x64
+          path: target/${{ env.PROFILE }}/alc-cam-host.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  host-win7:
     runs-on: windows-latest
     env:
-      # タグ (Release) は release (LTO・1 本の codegen で小さく)。PR / main は確かめるだけなので速い ci (Cargo.toml)
-      PROFILE: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'ci' }}
       # 32 ビット・Windows 7 向けの build-std に使う nightly。日付で固定する (毎回入れ直すと std の元のファイルの時刻が変わり、
       # キャッシュが当たっても std と依存を全部作り直していた)。上げるときはこの 1 か所を変える
       NIGHTLY: nightly-2026-12-11
     steps:
       - uses: actions/checkout@v4
-      # 日本語を含む .ps1 は BOM が無いと Windows PowerShell 5.1 が Shift_JIS で読んで壊れる
-      - name: PowerShell の構文と BOM
-        shell: pwsh
-        run: |
-          $bad = 0
-          foreach ($f in git ls-files '*.ps1') {
-            $b = [IO.File]::ReadAllBytes($f)
-            if ($b.Length -lt 3 -or $b[0] -ne 0xEF -or $b[1] -ne 0xBB -or $b[2] -ne 0xBF) { Write-Host "::error file=$f::UTF-8 BOM がありません"; $bad++ }
-            $errs = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs)
-            foreach ($e in $errs) { Write-Host "::error file=$f,line=$($e.Extent.StartLineNumber)::$($e.Message)"; $bad++ }
-          }
-          if ($bad) { exit 1 }
       # キーに profile を入れる (rust-cache はキーが当たると保存し直さないので、ci と release の出力を別に持つ)
       - uses: Swatinem/rust-cache@v2
         with:
@@ -105,7 +111,6 @@ jobs:
           path: target-win7
           key: win7dir-${{ env.PROFILE }}-${{ env.NIGHTLY }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: win7dir-${{ env.PROFILE }}-${{ env.NIGHTLY }}-
-      - run: cargo build --profile ${{ env.PROFILE }} -p alc-cam-host
       # 32 ビット・Windows 7 の PC (本社の IT点呼の PC 等) 向けの host。Rust の std の Windows 向けは Windows 10 以降なので、
       # tier 3 の i686-win7-windows-msvc を nightly の build-std で作る (0.5.5〜)。
       # Windows 7 に無い関数を直に import すると exe が起動しないので、import の表に無いことも確かめる
@@ -124,6 +129,35 @@ jobs:
           $hit = $deny | Where-Object { $imports -match [regex]::Escape($_) }
           if ($hit) { Write-Host "::error::Windows 7 に無い (入っているとは限らない) 関数・DLL を import しています: $($hit -join ', ')"; exit 1 }
           Write-Host ($imports -split "`n" | Select-String '\.dll' | Out-String)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-win7
+          path: target-win7/i686-win7-windows-msvc/${{ env.PROFILE }}/alc-cam-host.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: [host-x64, host-win7]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # 日本語を含む .ps1 は BOM が無いと Windows PowerShell 5.1 が Shift_JIS で読んで壊れる
+      - name: PowerShell の構文と BOM
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($f in git ls-files '*.ps1') {
+            $b = [IO.File]::ReadAllBytes($f)
+            if ($b.Length -lt 3 -or $b[0] -ne 0xEF -or $b[1] -ne 0xBB -or $b[2] -ne 0xBF) { Write-Host "::error file=$f::UTF-8 BOM がありません"; $bad++ }
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs)
+            foreach ($e in $errs) { Write-Host "::error file=$f,line=$($e.Extent.StartLineNumber)::$($e.Message)"; $bad++ }
+          }
+          if ($bad) { exit 1 }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: host-*
+          path: built
       # MSI は WiX 5.0.2 に固定 (v6 以降は OSMF の EULA の受諾が要り、無いと WIX7015 で止まる)
       - name: WiX 5.0.2
         shell: pwsh
@@ -136,7 +170,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = if ('${{ github.ref }}'.StartsWith('refs/tags/v')) { '${{ github.ref_name }}'.TrimStart('v') } else { (Get-Content -Raw extension/manifest.json | ConvertFrom-Json).version }
-          ./scripts/pack-release.ps1 -Version $ver -Exe64 "target/$env:PROFILE/alc-cam-host.exe" -Exe86 "target-win7/i686-win7-windows-msvc/$env:PROFILE/alc-cam-host.exe"
+          ./scripts/pack-release.ps1 -Version $ver -Exe64 built/host-x64/alc-cam-host.exe -Exe86 built/host-win7/alc-cam-host.exe
       # 中身の表 (ファイル・HKCU・perUser・NeverOverwrite) と、runner のユーザーに入れて 自己更新の真似 → 修復 → 上げ → 下げ拒否 → 外す
       - name: MSI の検査
         shell: pwsh
