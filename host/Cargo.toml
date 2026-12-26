@@ -4,7 +4,7 @@
 # シグナリング (cf-alc-signaling の /cam-room) は拡張が持ち、ここへは stdin/stdout の JSON で中継される。
 [package]
 name = "alc-cam-host"
-version = "0.5.29"
+version = "0.5.30"
 edition = "2021"
 publish = false
 
@@ -25,7 +25,7 @@ base64 = "0.22"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 
-# USB の端末のファームの書き直し (`flash.rs`、0.5.29〜)。espflash の CLI の部分は入れない
+# USB の端末のファームの書き直し (`flash.rs`、0.5.30〜)。espflash の CLI の部分は入れない
 espflash = { version = "4.7", default-features = false, features = ["serialport"] }
 serialport = { version = "4.7", default-features = false }
 

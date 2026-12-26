@@ -445,7 +445,7 @@ test('機種名: alc の画面以外からは受けない', async () => {
   assert.equal(ports.length, 0);
 });
 
-// ---- 端末の復旧 ({type:'flash_device'}、0.5.29〜) ----
+// ---- 端末の復旧 ({type:'flash_device'}、0.5.30〜) ----
 
 test('復旧: host に 1 通送り、書き終わったら端末の番号を返して切る', async () => {
   const answer = ask({ type: 'flash_device', target: 'station-c6' });

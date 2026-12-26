@@ -51,7 +51,7 @@
 // このためだけに host を起動して PDF を IPP (か LPR) でプリンターへ送らせる。docs/extension-messages.md
 // 機種名 (0.5.27〜): {type:'printer_info', printer} で、host にプリンターの機種名と扱える形式を IPP で聞かせる。docs/extension-messages.md
 //
-// 端末の復旧 (0.5.29〜): {type:'flash_device', target, serial} で、USB の端末のファームを host に書き直させる (中身が空・書きかけの端末は
+// 端末の復旧 (0.5.30〜): {type:'flash_device', target, serial} で、USB の端末のファームを host に書き直させる (中身が空・書きかけの端末は
 // ブラウザから書けない)。ファームは host が公開中の物を取る。docs/extension-messages.md
 // パネルの「Station C6 を復旧」は、点呼の画面を退かしてから同じ物を頼む。lib/recover.js
 //
@@ -795,7 +795,7 @@ const FLASH_TARGETS = ['station-c6'];
 let flashing = false;
 
 /**
- * USB の端末のファームを書き直す (0.5.29〜)。鍵と血圧計の登録は残る。画面が閉じても書き終えるまで待つ (途中で切ると起動しない端末が残る)。
+ * USB の端末のファームを書き直す (0.5.30〜)。鍵と血圧計の登録は残る。画面が閉じても書き終えるまで待つ (途中で切ると起動しない端末が残る)。
  * 端末が 2 台以上あれば `devices` に USB のシリアル番号を返すので、`serial` で選んで頼み直す
  */
 const flashDevice = (msg, onProgress = () => {}) =>
@@ -812,7 +812,7 @@ const flashDevice = (msg, onProgress = () => {}) =>
 // host は端末を探して聞くのに 25 秒、公開中の版を取るのに最大 60 秒かける
 const DIAG_TIMEOUT_MS = 90_000;
 
-/** USB の端末を 1 回再起動させて状態を聞く (0.5.29〜。パネルからだけ) */
+/** USB の端末を 1 回再起動させて状態を聞く (0.5.30〜。パネルからだけ) */
 const diagDevice = (msg) =>
   onDevice('diag_device', msg, (m) => m.type === 'diag_done' && { ok: true, serial: m.serial, report: m.report }, {
     timeoutMs: DIAG_TIMEOUT_MS,

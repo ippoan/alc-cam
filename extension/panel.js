@@ -130,7 +130,7 @@ const initial = await loadSettings();
 renderToggle(initial.enabled);
 renderStatus((await chrome.storage.session.get(STATUS_KEY))[STATUS_KEY]);
 
-// ---- Station C6 の復旧 (0.5.29〜) ----------------------------------------------
+// ---- Station C6 の復旧 (0.5.30〜) ----------------------------------------------
 // 端末が 2 台以上あると host が書かずに番号の一覧を返すので、選んでもう一度押してもらう
 
 for (const [id, kind] of [['recover-start', 'flash'], ['recover-diag', 'diag']]) {
