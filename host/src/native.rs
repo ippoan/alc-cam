@@ -119,6 +119,23 @@ pub enum In {
     /// プリンターの機種名と扱える形式を IPP の Get-Printer-Attributes で聞く (0.5.27〜。`print`)。`printer` は `print_pdf` と同じ規則。
     /// 答えは `printer_info` (繋がらない・読めないときも機種名 null・形式は空で返す) か、宛先が違えば `print_error`。config は要らない
     PrinterInfo { id: String, printer: String },
+    /// USB の端末のファームを書き直す (0.5.30〜。`flash`)。`target` は端末の種類 (`station-c6`)、`serial` は端末が 2 台以上あるときに
+    /// 選ぶ USB のシリアル番号。答えは `flash_done` か `flash_error`。config は要らない (拡張がこのためだけに起動する)
+    FlashDevice {
+        id: String,
+        target: String,
+        #[serde(default)]
+        serial: Option<String>,
+    },
+    /// つながっている USB の端末を数秒見て、`flash_devices` で返す (0.5.30〜)。ポートは開かないので、使用中でも取り合わない
+    FlashCheck { id: String },
+    /// USB の端末を 1 回再起動させて状態を聞く (0.5.30〜。`diag`)。引数は `flash_device` と同じ。答えは `diag_done` か `flash_error`
+    DiagDevice {
+        id: String,
+        target: String,
+        #[serde(default)]
+        serial: Option<String>,
+    },
     /// 携帯で点呼のビーコン (0.5.28〜。`phone_tenko`)。`value` (16 進 16 桁) を `until_ms` (この PC の unix ミリ秒) まで出し続け、
     /// 受けた答えを 1 秒ごとに `heard`、止まった・出し直したを `state` で返す。差し替えも同じ。config は要らない (拡張がこのためだけに起動する)
     Beacon { value: String, until_ms: u64 },
@@ -215,6 +232,29 @@ pub struct PhoneAnswer {
     pub last_ms: u64,
 }
 
+/// 端末の診断。分からなかった物は null
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct DiagReport {
+    /// 動いているファームの版と、公開中の版
+    pub version: Option<String>,
+    pub published: Option<String>,
+    pub flavor: Option<String>,
+    /// NFC が使えるか
+    pub nfc: Option<bool>,
+    /// 血圧計の登録があるか・血圧計を使う設定か
+    pub bp_bonded: Option<bool>,
+    pub bp_enabled: Option<bool>,
+    /// 記録に残っている、直近の異常な再起動の理由
+    pub crash: Option<String>,
+}
+
+/// つながっている USB の端末。`blinking` は、つなぎ直しを繰り返している (中身が空か、書きかけで起動できない見込み)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FlashSeen {
+    pub serial: String,
+    pub blinking: bool,
+}
+
 /// host → 拡張
 // Windows 7 向けの host は idis_* の答えを作らない (`idis_off.rs`)
 #[cfg_attr(target_vendor = "win7", allow(dead_code))]
@@ -277,6 +317,16 @@ pub enum Out {
     /// `printer_info` の答え (0.5.27〜)。`model` は `printer-make-and-model` (分からなければ null)、`formats` は
     /// `document-format-supported` (分からなければ空)
     PrinterInfo { id: String, model: Option<String>, formats: Vec<String> },
+    /// `diag_device` の答え (0.5.30〜)
+    DiagDone { id: String, serial: String, report: DiagReport },
+    /// `flash_check` の答え (0.5.30〜)
+    FlashDevices { id: String, devices: Vec<FlashSeen> },
+    /// `flash_device` の途中経過 (0.5.30〜)。`stage` は `download` / `search` / `write`、`percent` は `write` の間だけ数える
+    FlashProgress { id: String, stage: &'static str, percent: u32 },
+    /// `flash_device` の答え (0.5.30〜): 書いて照合まで済んだ。`serial` は書いた端末の USB のシリアル番号
+    FlashDone { id: String, serial: String },
+    /// `devices` は、端末が 2 台以上あって選べなかったときの一覧 (USB のシリアル番号)。ほかの理由では空
+    FlashError { id: String, message: String, devices: Vec<String> },
     /// 携帯で点呼 (0.5.28〜): 出している間、1 秒ごとに (答えが無ければ空で)
     Heard { answers: Vec<PhoneAnswer> },
     /// 携帯で点呼のビーコンが出ているか。変わったときだけ

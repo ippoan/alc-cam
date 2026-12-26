@@ -51,6 +51,10 @@
 // このためだけに host を起動して PDF を IPP (か LPR) でプリンターへ送らせる。docs/extension-messages.md
 // 機種名 (0.5.27〜): {type:'printer_info', printer} で、host にプリンターの機種名と扱える形式を IPP で聞かせる。docs/extension-messages.md
 //
+// 端末の復旧 (0.5.30〜): {type:'flash_device', target, serial} で、USB の端末のファームを host に書き直させる (中身が空・書きかけの端末は
+// ブラウザから書けない)。ファームは host が公開中の物を取る。docs/extension-messages.md
+// パネルの「Station C6 を復旧」は、点呼の画面を退かしてから同じ物を頼む。lib/recover.js
+//
 // 携帯で点呼 (0.5.28〜): 点呼の画面が port 'phone-tenko' でつないでいる間だけ、このためだけの host がビーコンを出す。lib/phone-tenko.js
 //
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
@@ -62,6 +66,7 @@
 import { HOST_NAME, Host } from './lib/host.js';
 import { idisInit, idisRequest } from './lib/idis.js';
 import { connectPhoneTenko } from './lib/phone-tenko.js';
+import { notePwaTab, recover } from './lib/recover.js';
 import { CamRoom } from './lib/signaling.js';
 import { CONTROL_ACTIONS, fetchMine, fromPwa, parsePointerMessage, parseTokenMessage, printerAddr, redactRtsp, rtspUrl, tokenSub } from './lib/config.js';
 import { LEGACY_KEYS, LEGACY_PASSWORD_KEY, PASSWORDS_KEY, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
@@ -394,6 +399,8 @@ function reportUpdate(msg) {
 // `now`: host がたった今入れ替えた (host が見る人を数えて決めたこと、または強制) ので待たない。版が同じでも読み込み直す
 // (manifest を Chrome の版に合わせて書き換えた。host は違うときだけ書き換えるので、読み込み直しは 1 回で終わる)
 async function reloadIfUpdatedOnDisk(now = false) {
+  // 端末に書いている間は読み込み直さない (host が途中で終わる)。次の alarm で拾う
+  if (flashing) return;
   try {
     const disk = await (await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' })).json();
     if (!now && (disk.version === chrome.runtime.getManifest().version || viewerCount())) return;
@@ -779,6 +786,67 @@ async function printerInfo(msg, tabId) {
   );
 }
 
+// ---- 端末の復旧 --------------------------------------------------------------
+
+// host はファームを取るのに最大 60 秒 × 2、端末を探すのに 40 秒、書くのに 30 秒ほどかける
+const FLASH_TIMEOUT_MS = 240_000;
+const FLASH_TARGETS = ['station-c6'];
+/** 書いているか診断している最中 (同時に 2 つ起動すると、同じ端末を取り合う) */
+let flashing = false;
+
+/**
+ * USB の端末のファームを書き直す (0.5.30〜)。鍵と血圧計の登録は残る。画面が閉じても書き終えるまで待つ (途中で切ると起動しない端末が残る)。
+ * 端末が 2 台以上あれば `devices` に USB のシリアル番号を返すので、`serial` で選んで頼み直す
+ */
+const flashDevice = (msg, onProgress = () => {}) =>
+  onDevice(
+    'flash_device',
+    msg,
+    (m) => {
+      if (m.type === 'flash_progress') onProgress(m.stage, m.percent);
+      if (m.type === 'flash_done') return { ok: true, serial: m.serial };
+    },
+    { timeoutMs: FLASH_TIMEOUT_MS, timeoutError: '書き込みが終わりませんでした。USB を挿し直して、もう一度やり直してください' },
+  );
+
+// host は端末を探して聞くのに 25 秒、公開中の版を取るのに最大 60 秒かける
+const DIAG_TIMEOUT_MS = 90_000;
+
+/** USB の端末を 1 回再起動させて状態を聞く (0.5.30〜。パネルからだけ) */
+const diagDevice = (msg) =>
+  onDevice('diag_device', msg, (m) => m.type === 'diag_done' && { ok: true, serial: m.serial, report: m.report }, {
+    timeoutMs: DIAG_TIMEOUT_MS,
+    timeoutError: '診断が終わりませんでした。USB を挿し直して、もう一度やり直してください',
+  });
+
+/** 端末のポートを使う要求を、同時に 1 つだけ host に頼む。失敗の形はどれも flash_error */
+async function onDevice(type, { target, serial = null }, parse, opt) {
+  if (!FLASH_TARGETS.includes(target)) return { ok: false, error: 'invalid_target' };
+  if (serial !== null && (typeof serial !== 'string' || !/^[0-9A-Fa-f:]{1,40}$/.test(serial))) return { ok: false, error: 'invalid_serial' };
+  if (flashing) return { ok: false, error: '書き込みか診断の途中です。終わるまで待ってください' };
+  flashing = true;
+  try {
+    return await askHost(
+      { type, target, serial },
+      (m) => (m.type === 'flash_error' ? { ok: false, error: m.message, devices: m.devices ?? [] } : parse(m)),
+      opt,
+    );
+  } finally {
+    flashing = false;
+  }
+}
+
+// host は最大 9 秒見る
+const FLASH_CHECK_TIMEOUT_MS = 20_000;
+
+/** つながっている端末と、つなぎ直しを繰り返しているか。ポートは開かない (点呼の画面が使っていても見られる) */
+const checkDevices = () =>
+  askHost(
+    { type: 'flash_check' },
+    (m) => m.type === 'flash_devices' && { ok: true, devices: m.devices },
+    { timeoutMs: FLASH_CHECK_TIMEOUT_MS, timeoutError: 'host から答えがありません' },
+  );
+
 // ---- 携帯で点呼 --------------------------------------------------------------
 
 const PHONE_TENKO_STATUS_TIMEOUT_MS = 10_000;
@@ -800,6 +868,7 @@ async function onExternal(msg, sender) {
     return { ok: true };
   }
   if (!fromPwa(sender)) return { ok: false, error: 'origin' };
+  notePwaTab(sender);
   if (msg?.type === 'cam_pointer') {
     const p = parsePointerMessage(msg, sender);
     return p ? { ok: true, via: sendPointer(p.viewerId, p.pointer) } : { ok: false, error: 'pointer' };
@@ -808,6 +877,7 @@ async function onExternal(msg, sender) {
   if (msg?.type === 'legacy_alc_pick') return pickLegacyAlc(msg.dir, sender.tab?.id);
   if (msg?.type === 'print_pdf') return printPdf(msg);
   if (msg?.type === 'printer_info') return printerInfo(msg, sender.tab?.id);
+  if (msg?.type === 'flash_device') return flashDevice(msg);
   if (msg?.type === 'phone_tenko_status') return phoneTenkoStatus(sender.tab?.id);
   if (msg?.type === 'cam_status') return { ok: true, status: await snapshot() };
   // IDIS の NVR の録画 (0.5.9〜。パネルの欄と同じ idisRequest)。Windows 7 (サイドパネルの無い Chrome) では使わない
@@ -846,6 +916,18 @@ reloadIfUpdatedOnDisk();
 });
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'update_check') checkHostUpdate();
+  // パネルから。途中経過と結果は storage.session の RECOVER_KEY
+  if (msg?.type === 'recover' && sender.id === chrome.runtime.id && !sender.tab) {
+    const to = { target: 'station-c6', serial: msg.serial ?? null };
+    if (msg.kind === 'flash') recover('flash', (onProgress) => flashDevice(to, onProgress));
+    if (msg.kind === 'diag') recover('diag', () => diagDevice(to));
+  }
+  if (msg?.type === 'recover_check' && sender.id === chrome.runtime.id && !sender.tab) {
+    checkDevices()
+      .then(sendResponse)
+      .catch((e) => sendResponse({ ok: false, error: e.message }));
+    return true;
+  }
   // パネル (この拡張のページ) からだけ。答えは非同期
   if (msg?.type === 'idis' && sender.id === chrome.runtime.id && !sender.tab) {
     idisRequest(msg)

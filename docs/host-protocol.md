@@ -30,6 +30,9 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `legacy_alc_read` / `legacy_alc_pick` | `id`, `dir` | 旧アルコール検知機の記録を読む (0.5.18〜)・そのフォルダを選ぶ窓を出す (0.5.20〜)。下の「旧アルコール検知機の記録」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `print_pdf` | `id`, `printer`, `pdf_base64`, `job_name`, `sides` (0.5.23〜), `fit` (0.5.24〜), `protocol` (0.5.26〜) | PDF をプリンターへ IPP (0.5.26〜 は LPR も) で送る (0.5.22〜)。下の「印刷」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `printer_info` | `id`, `printer` | プリンターの機種名と扱える形式を IPP で聞く (0.5.27〜)。下の「印刷」。拡張はこれだけのために host を起動する (`config` は送らない) |
+| `flash_device` | `id`, `target`, `serial` | USB の端末のファームを書き直す (0.5.30〜。`flash.rs`)。`target` は `station-c6` だけ。拡張はこれだけのために host を起動する (`config` は要らない) |
+| `flash_check` | `id` | つながっている USB の端末を 4〜9 秒見る (0.5.30〜)。ポートは開かない。答えは `flash_devices` |
+| `diag_device` | `id`, `target`, `serial` | USB の端末を 1 回再起動させて状態を聞く (0.5.30〜。`diag.rs`)。引数は `flash_device` と同じ。答えは `diag_done` か `flash_error` |
 | `beacon` / `phone_tenko_status` | `value`, `until_ms` / `id` | 携帯で点呼のビーコンを出す (差し替えも同じ)・この PC で使えるか (0.5.28〜)。下の「携帯で点呼のビーコン」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `update_check` | `chrome` (Chrome の版の頭の数、0.5.21〜。分からなければ無し) | 6 時間ごととパネルの「今すぐ確認」。配信中は動いている host へ。host が動いていなければ (停止・待機・担当カメラ待ち) 拡張はこれだけのために起動し (`config` は送らない = RTSP は張らない)、`update` の答えが来たら切る |
 
@@ -48,6 +51,10 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `legacy_alc_files` / `legacy_alc_picked` / `legacy_alc_error` | `id` ほか | 旧アルコール検知機の記録の答え (0.5.18〜)。下の「旧アルコール検知機の記録」 |
 | `print_done` / `print_error` | `id` (`print_done` は `format` (0.5.25〜)、`print_error` は `message` も) | `print_pdf` の答え (0.5.22〜)。下の「印刷」。`print_error` は `printer_info` の宛先が違うときにも返す (0.5.27〜) |
 | `printer_info` | `id`, `model` (文字列か null), `formats` (文字列の配列) | `printer_info` の答え (0.5.27〜)。下の「印刷」 |
+| `flash_done` / `flash_error` | `id` (`flash_done` は書いた端末の `serial`、`flash_error` は `message` と `devices`) | `flash_device` の答え (0.5.30〜)。`devices` は端末が 2 台以上あって選べなかったときの USB のシリアル番号 |
+| `flash_progress` | `id`, `stage`, `percent` | `flash_device` の途中経過 (0.5.30〜)。`stage` は `download` / `search` / `write` |
+| `flash_devices` | `id`, `devices` | `flash_check` の答え (0.5.30〜)。`devices` は `{serial, blinking}` の配列。`blinking` は見ている間に 2 回以上つなぎ直した (中身が空か、壊れて起動できない見込み) |
+| `diag_done` | `id`, `serial`, `report` | `diag_device` の答え (0.5.30〜)。`report` は `version` (動いている版)・`published` (公開中の版)・`flavor`・`nfc` (使えるか)・`bp_bonded` (血圧計の登録)・`bp_enabled`・`crash` (記録に残る直近の異常な再起動の理由)。分からない物は null |
 | `heard` / `state` / `phone_tenko_status` | `answers` / `on`, `message` / `id`, `supported`, `message` | 携帯で点呼 (0.5.28〜)。下の「携帯で点呼のビーコン」 |
 | `restart` | `message` | (0.4.6〜) 自己更新で exe を入れ替えたので、見る人が居ない今のうちに TEARDOWN して終わる。拡張は待たずに起動し直す (古い拡張は知らない type を捨て、落ちたものとして 1 秒後に起動し直す) |
 | `update` | `state`, `current`, `latest`, `message`, `extension_deferred`, `extension_on_idle`, `extension_installed` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は見る人が居ないときに `restart` して新しい exe で起動し直す、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた。`extension_on_idle` (0.4.9〜): その拡張は host が見る人 0 人になった巡で自分から入れるので、拡張は 2 分後の確認し直しを予約しない (`false` か無い = 0.4.8 までの host。拡張は 2 分後に確認し直す)。`extension_installed` (0.4.9〜): この確認で拡張のフォルダを入れ替えたか、版はそのままで manifest をこの PC の Chrome に合わせて書き換えた (0.5.21〜。114 未満なら `sidePanel` の権限と `side_panel` を除き、114 以降なら戻す。違うときだけ)。拡張は見る人が居ても読み込み直す (host が見る人 0 人を確かめたか、見る側の強制) |

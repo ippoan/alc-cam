@@ -1,4 +1,4 @@
-// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'})・印刷の口 ({type:'print_pdf'}・{type:'printer_info'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
+// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'})・印刷の口 ({type:'print_pdf'}・{type:'printer_info'})・端末の復旧の口 ({type:'flash_device'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
 //
 //   node --test test/legacy-alc.test.mjs      (npm install は要らない)
 //
@@ -17,6 +17,8 @@ const session = { status: { hostVersion: '0.5.19', update: ['最新', 'ok'], upd
 
 let ports = [];
 let reloads = 0;
+/** 別のページに替えたタブ [番号, URL] */
+let moved = [];
 const alarms = [];
 Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Mozilla/5.0 (Windows NT 6.1) Chrome/109.0.0.0 Safari/537.36' }, configurable: true });
 // ディスクの manifest.json (版は動いている物と同じ)
@@ -26,7 +28,7 @@ globalThis.chrome = {
   action: { setPopup: async () => {}, setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
   alarms: { get: async () => ({}), create: (name, opt) => alarms.push([name, opt]), clear: async () => {}, onAlarm: event() },
   storage: { local: area(), session: area(session), onChanged: event() },
-  tabs: { onRemoved: event() },
+  tabs: { onRemoved: event(), update: async (id, { url }) => { if (id === 9) throw new Error('No tab with id: 9'); moved.push([id, url]); } },
   runtime: {
     id: 'test',
     lastError: undefined,
@@ -441,4 +443,157 @@ test('機種名: 宛先が違えば host を起動せず invalid_printer', async
 test('機種名: alc の画面以外からは受けない', async () => {
   assert.deepEqual(await ask({ type: 'printer_info', printer: '192.168.1.20' }, 'https://example.com'), { ok: false, error: 'origin' });
   assert.equal(ports.length, 0);
+});
+
+// ---- 端末の復旧 ({type:'flash_device'}、0.5.30〜) ----
+
+test('復旧: host に 1 通送り、書き終わったら端末の番号を返して切る', async () => {
+  const answer = ask({ type: 'flash_device', target: 'station-c6' });
+  await tick();
+  const [port] = ports;
+  const [{ id, ...sent }] = port.sent;
+  assert.deepEqual(sent, { type: 'flash_device', target: 'station-c6', serial: null });
+  // 書いている間の 2 つ目は host を起動せずに断る
+  assert.equal((await ask({ type: 'flash_device', target: 'station-c6' })).ok, false);
+  assert.equal(ports.length, 1);
+  port.onMessage.emit({ type: 'flash_done', id, serial: '84:C7:BB:00:00:01' });
+  assert.deepEqual(await answer, { ok: true, serial: '84:C7:BB:00:00:01' });
+  assert.equal(port.closed, 1);
+});
+
+test('復旧: 2 台以上あれば番号の一覧を返し、選んだ番号で頼み直せる', async () => {
+  const first = ask({ type: 'flash_device', target: 'station-c6' });
+  await tick();
+  const devices = ['84:C7:BB:00:00:01', '84:C7:BB:00:00:02'];
+  ports[0].onMessage.emit({ type: 'flash_error', id: ports[0].sent[0].id, message: '2 台以上', devices });
+  assert.deepEqual(await first, { ok: false, error: '2 台以上', devices });
+  const second = ask({ type: 'flash_device', target: 'station-c6', serial: devices[1] });
+  await tick();
+  assert.equal(ports[1].sent[0].serial, devices[1]);
+  ports[1].onMessage.emit({ type: 'flash_done', id: ports[1].sent[0].id, serial: devices[1] });
+  assert.equal((await second).ok, true);
+});
+
+test('復旧: 書いている途中で画面のタブが閉じても切らない', async () => {
+  const answer = ask({ type: 'flash_device', target: 'station-c6' });
+  await tick();
+  chrome.tabs.onRemoved.emit(7);
+  await tick();
+  assert.equal(ports[0].closed, 0);
+  ports[0].onMessage.emit({ type: 'flash_done', id: ports[0].sent[0].id, serial: 'a' });
+  assert.equal((await answer).ok, true);
+});
+
+test('復旧: 知らない端末・崩れた番号・alc の画面以外では host を起動しない', async () => {
+  for (const target of [undefined, '', 'cores3', 'https://example.com/x.bin']) {
+    assert.deepEqual(await ask({ type: 'flash_device', target }), { ok: false, error: 'invalid_target' });
+  }
+  for (const serial of [5, '', '../x', 'COM3 --x']) {
+    assert.deepEqual(await ask({ type: 'flash_device', target: 'station-c6', serial }), { ok: false, error: 'invalid_serial' });
+  }
+  assert.deepEqual(await ask({ type: 'flash_device', target: 'station-c6' }, 'https://example.com'), { ok: false, error: 'origin' });
+  assert.equal(ports.length, 0);
+});
+
+// ---- パネルの「Station C6 を復旧」 ----
+
+const press = (serial = null, sender = { id: 'test' }, kind = 'flash') => chrome.runtime.onMessage.emit({ type: 'recover', kind, serial }, sender, () => {});
+const from = (sender) => new Promise((resolve) => onMessageExternal.emit({ type: 'cam_status' }, { origin: ORIGIN, ...sender }, resolve));
+const settle = async () => {
+  for (let i = 0; i < 5; i++) await tick();
+};
+
+test('パネルの復旧: 点呼の画面を退かしてから書き、結果を残す', async (t) => {
+  moved = [];
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 10 * 60_000 }); // 前のテストのタブは古い
+  await from({ tab: { id: 20 } }); // 3 分より前に閉じた (もう送ってこない) 画面
+  t.mock.timers.tick(4 * 60_000);
+  await from({ tab: { id: 21 }, frameId: 0 });
+  await from({ tab: { id: 9 }, frameId: 0 }); // 閉じたタブ: 替えられなくても続ける
+  await from({ tab: { id: 22 }, frameId: 3 }); // 埋め込みの枠
+  await from({ tab: { id: 23 }, origin: 'https://example.com' });
+  press();
+  await settle();
+  assert.deepEqual(moved, [[21, 'flashing.html']]);
+  assert.deepEqual(session.recover, { kind: 'flash', state: 'running' });
+  const { id, ...sent } = ports[0].sent[0];
+  assert.deepEqual(sent, { type: 'flash_device', target: 'station-c6', serial: null });
+  // 書いている間: もう一度押しても何もしない。新しい拡張が入っても読み込み直さない
+  const before = reloads;
+  press();
+  globalThis.fetch = async () => ({ json: async () => ({ version: '9.9.9' }) });
+  chrome.alarms.onAlarm.emit({ name: 'alc-cam-watchdog' });
+  await settle();
+  assert.equal(ports.length, 1);
+  assert.equal(reloads, before);
+  ports[0].onMessage.emit({ type: 'flash_progress', id, stage: 'write', percent: 40 });
+  await settle();
+  assert.deepEqual(session.recover, { kind: 'flash', state: 'running', stage: 'write', percent: 40 });
+  ports[0].onMessage.emit({ type: 'flash_done', id, serial: 'AA:01' });
+  await settle();
+  assert.deepEqual(session.recover, { kind: 'flash', state: 'done', serial: 'AA:01', report: undefined });
+  chrome.alarms.onAlarm.emit({ name: 'alc-cam-watchdog' });
+  await settle();
+  assert.equal(reloads, before + 1);
+  globalThis.fetch = async () => ({ json: async () => ({ version: '0.0.0' }) });
+});
+
+test('パネルの復旧: 2 台以上なら番号の一覧を残し、選んだ番号で書く。host が無ければ失敗を残す', async () => {
+  press();
+  await settle();
+  ports[0].onMessage.emit({ type: 'flash_error', id: ports[0].sent[0].id, message: '2 台以上', devices: ['AA:01', 'AA:02'] });
+  await settle();
+  assert.deepEqual(session.recover, { kind: 'flash', state: 'error', message: '2 台以上', devices: ['AA:01', 'AA:02'] });
+  press('AA:02');
+  await settle();
+  assert.equal(ports[1].sent[0].serial, 'AA:02');
+  chrome.runtime.lastError = { message: 'not found' };
+  ports[1].onDisconnect.emit();
+  await settle();
+  assert.equal(session.recover.state, 'error');
+  assert.match(session.recover.message, /not found/);
+});
+
+test('パネルの診断: 画面を退かして host に聞き、結果を残す。書き込みとは同時に動かさない', async () => {
+  moved = [];
+  await from({ tab: { id: 30 }, frameId: 0 });
+  press('AA:01', { id: 'test' }, 'diag');
+  await settle();
+  assert.deepEqual(moved, [[30, 'flashing.html']]);
+  const { id, ...sent } = ports[0].sent[0];
+  assert.deepEqual(sent, { type: 'diag_device', target: 'station-c6', serial: 'AA:01' });
+  assert.equal((await ask({ type: 'flash_device', target: 'station-c6' })).ok, false);
+  const report = { version: '1', nfc: true };
+  ports[0].onMessage.emit({ type: 'diag_done', id, serial: 'AA:01', report });
+  await settle();
+  assert.deepEqual(session.recover, { kind: 'diag', state: 'done', serial: 'AA:01', report });
+  // 点呼の画面からは頼めない
+  assert.deepEqual(await ask({ type: 'diag_device', target: 'station-c6' }), { ok: false, error: 'unknown' });
+});
+
+test('パネルの復旧: つながっている端末を host に聞いて返す。パネル以外には答えない', async () => {
+  const devices = [{ serial: 'AA:01', blinking: true }];
+  const answer = new Promise((resolve) => chrome.runtime.onMessage.emit({ type: 'recover_check' }, { id: 'test' }, resolve));
+  await tick();
+  const { id, ...sent } = ports[0].sent[0];
+  assert.deepEqual(sent, { type: 'flash_check' });
+  ports[0].onMessage.emit({ type: 'flash_devices', id, devices });
+  assert.deepEqual(await answer, { ok: true, devices });
+  assert.equal(ports[0].closed, 1);
+  chrome.runtime.onMessage.emit({ type: 'recover_check' }, { id: 'test', tab: { id: 1 } }, () => {});
+  assert.equal(ports.length, 1);
+});
+
+test('パネルの復旧: パネル以外 (タブの中のページ・ほかの拡張) からは始めない', async () => {
+  press(null, { id: 'test', tab: { id: 1 } });
+  press(null, { id: 'other' });
+  await settle();
+  assert.equal(ports.length, 0);
+});
+
+test('パネルの復旧: 書いている間に worker が止まっていたら、起き直したときに失敗にする', async () => {
+  session.recover = { kind: 'flash', state: 'running' };
+  await import('../extension/lib/recover.js?restarted');
+  await settle();
+  assert.equal(session.recover.state, 'error');
 });

@@ -4,7 +4,7 @@
 //   状態 (session) を background が書く → ここで storage.onChanged を見て描く
 
 import { IDIS_KEY } from './lib/idis.js';
-import { DEFAULTS, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
+import { DEFAULTS, RECOVER_KEY, STATUS_KEY, loadSettings, setEnabled } from './lib/settings.js';
 
 // サイドパネルの無い Chrome (Windows 7 の Chrome 109) では吹き出しで出る (background.js の setPopup)。見た目は panel.css の html.popup
 const POPUP = !chrome.sidePanel;
@@ -122,12 +122,90 @@ setInterval(() => lastStatus && setStatus('st-token', tokenLabel(lastStatus.toke
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'session' && changes[STATUS_KEY]) renderStatus(changes[STATUS_KEY].newValue);
   if (area === 'session' && changes[IDIS_KEY]) renderIdisJob(changes[IDIS_KEY].newValue);
+  if (area === 'session' && changes[RECOVER_KEY]) renderRecover(changes[RECOVER_KEY].newValue);
   if (area === 'local' && changes.enabled) renderToggle(changes.enabled.newValue ?? DEFAULTS.enabled);
 });
 
 const initial = await loadSettings();
 renderToggle(initial.enabled);
 renderStatus((await chrome.storage.session.get(STATUS_KEY))[STATUS_KEY]);
+
+// ---- Station C6 の復旧 (0.5.30〜) ----------------------------------------------
+// 端末が 2 台以上あると host が書かずに番号の一覧を返すので、選んでもう一度押してもらう
+
+for (const [id, kind] of [['recover-start', 'flash'], ['recover-diag', 'diag']]) {
+  $(id).addEventListener('click', () => {
+    $('recover-start').disabled = $('recover-diag').disabled = true;
+    const sel = $('recover-serial');
+    chrome.runtime.sendMessage({ type: 'recover', kind, serial: (!sel.hidden && sel.value) || null });
+  });
+}
+
+/** 診断の結果 → [文言, class] */
+function diagLabel({ serial, report: r }) {
+  const old = r.version && r.published && r.version !== r.published;
+  const other = r.flavor !== 'timecard-c6';
+  const lines = [
+    `診断しました (${serial})`,
+    other && 'Station C6 と名乗っていません。別の端末なら、復旧しないでください',
+    `ファーム: ${r.version ?? '分かりません'}${old ? ` (公開中の ${r.published} と違います)` : r.published ? ' (公開中の版)' : ' (公開中の版は取れませんでした)'}`,
+    `NFC: ${{ true: '使えます', false: '見つかりません。NFC の線を確かめてください' }[r.nfc] ?? '分かりません'}`,
+    `血圧計: ${{ true: '登録あり', false: '登録なし' }[r.bp_bonded] ?? '分かりません'}${r.bp_enabled === false ? ' (使わない設定)' : ''}`,
+    `異常な再起動: ${r.crash ? `記録あり (${r.crash})` : '記録なし'}`,
+  ];
+  return [lines.filter(Boolean).join('\n'), other || old || r.nfc === false || r.crash ? 'warn' : 'ok'];
+}
+
+let checking = false;
+
+/** つながっている端末を数秒見る (ポートは開かない) */
+async function checkUsb() {
+  if (checking) return;
+  checking = $('recover-check').disabled = true;
+  setStatus('recover-usb', ['調べています… (数秒)', '']);
+  const r = await chrome.runtime.sendMessage({ type: 'recover_check' }).catch((e) => ({ ok: false, error: e.message }));
+  checking = false;
+  $('recover-check').disabled = $('recover-start').disabled;
+  setStatus('recover-usb', usbLabel(r));
+}
+
+function usbLabel(r) {
+  if (!r?.ok) return [`調べられません: ${r?.error ?? '答えがありません'}`, 'warn'];
+  if (!r.devices.length) return ['端末が見つかりません', 'warn'];
+  const line = (d) => `見つかりました (${d.serial})${d.blinking ? '\nつなぎ直しを繰り返しています。中身が空か、壊れている見込みです。復旧してください' : '。USB は安定しています'}`;
+  return [r.devices.map(line).join('\n'), r.devices.some((d) => d.blinking) ? 'warn' : 'ok'];
+}
+
+$('recover-check').addEventListener('click', checkUsb);
+
+let wasRunning = false;
+function renderRecover(job) {
+  // 書き終わったら、起動できたかを見せる
+  if (wasRunning && job?.state !== 'running') checkUsb();
+  wasRunning = job?.state === 'running';
+  const running = job?.state === 'running';
+  $('recover-start').disabled = $('recover-diag').disabled = running;
+  const sel = $('recover-serial');
+  // 書いている間は選んだ物を見せたままにする
+  if (!running) {
+    const devices = job?.devices ?? [];
+    sel.replaceChildren(...devices.map((d) => new Option(d, d)));
+    sel.hidden = !devices.length;
+  }
+  sel.disabled = running;
+  $('recover-check').disabled = running || checking;
+  if (running && job.kind === 'diag') return setStatus('recover-st', ['診断しています… 端末の USB を抜かないでください', '']);
+  if (running) {
+    const stage = { download: 'ファームを取っています', search: '端末を探しています', write: `書いています ${job.percent}%` }[job.stage] ?? '始めています';
+    return setStatus('recover-st', [`${stage}… 端末の USB を抜かないでください`, '']);
+  }
+  if (job?.state === 'done' && job.kind === 'diag') return setStatus('recover-st', diagLabel(job));
+  if (job?.state === 'done') return setStatus('recover-st', [`書き直しました (${job.serial})`, 'ok']);
+  setStatus('recover-st', job ? [`${job.kind === 'diag' ? '診断' : '書き直し'}できませんでした: ${job.message}`, 'warn'] : ['', '']);
+}
+
+renderRecover((await chrome.storage.session.get(RECOVER_KEY))[RECOVER_KEY]);
+if (!POPUP && !wasRunning) checkUsb();
 
 // ---- IDIS の NVR の録画 (0.5.8〜) ------------------------------------------------
 // 一覧 → 日を選ぶ → 時 × カメラの表 (録画のある枠を押すとその 1 時間を開始・終了に入れる) → 取り出し。
