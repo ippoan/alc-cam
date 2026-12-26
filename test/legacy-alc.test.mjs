@@ -497,7 +497,7 @@ test('復旧: 知らない端末・崩れた番号・alc の画面以外では h
 
 // ---- パネルの「Station C6 を復旧」 ----
 
-const press = (serial = null, sender = { id: 'test' }) => chrome.runtime.onMessage.emit({ type: 'recover', serial }, sender, () => {});
+const press = (serial = null, sender = { id: 'test' }, kind = 'flash') => chrome.runtime.onMessage.emit({ type: 'recover', kind, serial }, sender, () => {});
 const from = (sender) => new Promise((resolve) => onMessageExternal.emit({ type: 'cam_status' }, { origin: ORIGIN, ...sender }, resolve));
 const settle = async () => {
   for (let i = 0; i < 5; i++) await tick();
@@ -515,7 +515,7 @@ test('パネルの復旧: 点呼の画面を退かしてから書き、結果を
   press();
   await settle();
   assert.deepEqual(moved, [[21, 'flashing.html']]);
-  assert.deepEqual(session.recover, { state: 'running' });
+  assert.deepEqual(session.recover, { kind: 'flash', state: 'running' });
   const { id, ...sent } = ports[0].sent[0];
   assert.deepEqual(sent, { type: 'flash_device', target: 'station-c6', serial: null });
   // 書いている間: もう一度押しても何もしない。新しい拡張が入っても読み込み直さない
@@ -528,10 +528,10 @@ test('パネルの復旧: 点呼の画面を退かしてから書き、結果を
   assert.equal(reloads, before);
   ports[0].onMessage.emit({ type: 'flash_progress', id, stage: 'write', percent: 40 });
   await settle();
-  assert.deepEqual(session.recover, { state: 'running', stage: 'write', percent: 40 });
+  assert.deepEqual(session.recover, { kind: 'flash', state: 'running', stage: 'write', percent: 40 });
   ports[0].onMessage.emit({ type: 'flash_done', id, serial: 'AA:01' });
   await settle();
-  assert.deepEqual(session.recover, { state: 'done', serial: 'AA:01' });
+  assert.deepEqual(session.recover, { kind: 'flash', state: 'done', serial: 'AA:01', report: undefined });
   chrome.alarms.onAlarm.emit({ name: 'alc-cam-watchdog' });
   await settle();
   assert.equal(reloads, before + 1);
@@ -543,7 +543,7 @@ test('パネルの復旧: 2 台以上なら番号の一覧を残し、選んだ�
   await settle();
   ports[0].onMessage.emit({ type: 'flash_error', id: ports[0].sent[0].id, message: '2 台以上', devices: ['AA:01', 'AA:02'] });
   await settle();
-  assert.deepEqual(session.recover, { state: 'error', message: '2 台以上', devices: ['AA:01', 'AA:02'] });
+  assert.deepEqual(session.recover, { kind: 'flash', state: 'error', message: '2 台以上', devices: ['AA:01', 'AA:02'] });
   press('AA:02');
   await settle();
   assert.equal(ports[1].sent[0].serial, 'AA:02');
@@ -552,6 +552,23 @@ test('パネルの復旧: 2 台以上なら番号の一覧を残し、選んだ�
   await settle();
   assert.equal(session.recover.state, 'error');
   assert.match(session.recover.message, /not found/);
+});
+
+test('パネルの診断: 画面を退かして host に聞き、結果を残す。書き込みとは同時に動かさない', async () => {
+  moved = [];
+  await from({ tab: { id: 30 }, frameId: 0 });
+  press('AA:01', { id: 'test' }, 'diag');
+  await settle();
+  assert.deepEqual(moved, [[30, 'flashing.html']]);
+  const { id, ...sent } = ports[0].sent[0];
+  assert.deepEqual(sent, { type: 'diag_device', target: 'station-c6', serial: 'AA:01' });
+  assert.equal((await ask({ type: 'flash_device', target: 'station-c6' })).ok, false);
+  const report = { version: '1', nfc: true };
+  ports[0].onMessage.emit({ type: 'diag_done', id, serial: 'AA:01', report });
+  await settle();
+  assert.deepEqual(session.recover, { kind: 'diag', state: 'done', serial: 'AA:01', report });
+  // 点呼の画面からは頼めない
+  assert.deepEqual(await ask({ type: 'diag_device', target: 'station-c6' }), { ok: false, error: 'unknown' });
 });
 
 test('パネルの復旧: つながっている端末を host に聞いて返す。パネル以外には答えない', async () => {
@@ -575,7 +592,7 @@ test('パネルの復旧: パネル以外 (タブの中のページ・ほかの�
 });
 
 test('パネルの復旧: 書いている間に worker が止まっていたら、起き直したときに失敗にする', async () => {
-  session.recover = { state: 'running' };
+  session.recover = { kind: 'flash', state: 'running' };
   await import('../extension/lib/recover.js?restarted');
   await settle();
   assert.equal(session.recover.state, 'error');

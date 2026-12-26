@@ -192,6 +192,7 @@ USB の端末のファームを書き直す (復旧)。中身が空の端末・�
   拡張の `flashing.html` に替えて (= 画面が閉じてポートを放す) から書き、終わったら (失敗しても) 履歴を 1 つ戻して元の画面に返す。
   新しい権限は使わない。途中経過と結果は `chrome.storage.session` の `recover` (`extension/lib/recover.js`)。
   パネルには、つながっている端末と、つなぎ直しを繰り返しているか (host の `flash_check`) も出す。
+  「診断」は同じ退かし方で host の `diag_device` に聞く (版・NFC・血圧計の登録・異常な再起動)。端末は 1 回再起動する。画面からは頼めない
   サイドパネルの無い Chrome (Windows 7) の吹き出しには出さない
 - 0.5.28 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.28 までの host は `{ ok: false, error: 'host が古いので使えません。host を更新してください' }`
 

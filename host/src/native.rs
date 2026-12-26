@@ -129,6 +129,13 @@ pub enum In {
     },
     /// つながっている USB の端末を数秒見て、`flash_devices` で返す (0.5.29〜)。ポートは開かないので、使用中でも取り合わない
     FlashCheck { id: String },
+    /// USB の端末を 1 回再起動させて状態を聞く (0.5.29〜。`diag`)。引数は `flash_device` と同じ。答えは `diag_done` か `flash_error`
+    DiagDevice {
+        id: String,
+        target: String,
+        #[serde(default)]
+        serial: Option<String>,
+    },
     /// 携帯で点呼のビーコン (0.5.28〜。`phone_tenko`)。`value` (16 進 16 桁) を `until_ms` (この PC の unix ミリ秒) まで出し続け、
     /// 受けた答えを 1 秒ごとに `heard`、止まった・出し直したを `state` で返す。差し替えも同じ。config は要らない (拡張がこのためだけに起動する)
     Beacon { value: String, until_ms: u64 },
@@ -225,6 +232,22 @@ pub struct PhoneAnswer {
     pub last_ms: u64,
 }
 
+/// 端末の診断。分からなかった物は null
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct DiagReport {
+    /// 動いているファームの版と、公開中の版
+    pub version: Option<String>,
+    pub published: Option<String>,
+    pub flavor: Option<String>,
+    /// NFC が使えるか
+    pub nfc: Option<bool>,
+    /// 血圧計の登録があるか・血圧計を使う設定か
+    pub bp_bonded: Option<bool>,
+    pub bp_enabled: Option<bool>,
+    /// 記録に残っている、直近の異常な再起動の理由
+    pub crash: Option<String>,
+}
+
 /// つながっている USB の端末。`blinking` は、つなぎ直しを繰り返している (中身が空か、書きかけで起動できない見込み)
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FlashSeen {
@@ -294,6 +317,8 @@ pub enum Out {
     /// `printer_info` の答え (0.5.27〜)。`model` は `printer-make-and-model` (分からなければ null)、`formats` は
     /// `document-format-supported` (分からなければ空)
     PrinterInfo { id: String, model: Option<String>, formats: Vec<String> },
+    /// `diag_device` の答え (0.5.29〜)
+    DiagDone { id: String, serial: String, report: DiagReport },
     /// `flash_check` の答え (0.5.29〜)
     FlashDevices { id: String, devices: Vec<FlashSeen> },
     /// `flash_device` の途中経過 (0.5.29〜)。`stage` は `download` / `search` / `write`、`percent` は `write` の間だけ数える

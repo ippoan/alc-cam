@@ -46,11 +46,13 @@ const CHECK_FOR: Duration = Duration::from_secs(9);
 
 /// 書ける端末
 #[derive(Debug, PartialEq)]
-struct Target {
+pub struct Target {
     name: &'static str,
     chip: Chip,
     boot: &'static str,
     main: &'static str,
+    /// 公開中の版が書いてある (配布ページの manifest)
+    manifest: &'static str,
 }
 
 const TARGETS: &[Target] = &[Target {
@@ -58,13 +60,14 @@ const TARGETS: &[Target] = &[Target {
     chip: Chip::Esp32c6,
     boot: "https://ippoan.github.io/alc-app-s3/firmware/alc-hub-c6-station-boot.bin",
     main: "https://ippoan.github.io/alc-app-s3/firmware/alc-hub-c6-station-main.bin",
+    manifest: "https://ippoan.github.io/alc-app-s3/manifest-station-c6.json",
 }];
 
 /// 書けなかった理由。`devices` は、端末が 2 台以上あって選べなかったときの一覧 (USB のシリアル番号)
 #[derive(Debug, Default, PartialEq)]
-struct Failure {
-    message: String,
-    devices: Vec<String>,
+pub struct Failure {
+    pub message: String,
+    pub devices: Vec<String>,
 }
 
 impl From<String> for Failure {
@@ -158,7 +161,7 @@ impl Watch {
 }
 
 fn flash(target: &str, serial: Option<&str>, progress: Progress) -> Result<String, Failure> {
-    let target = TARGETS.iter().find(|t| t.name == target).ok_or_else(|| "この端末の書き直しには対応していません".to_string())?;
+    let target = find_target(target)?;
     progress("download", 0);
     let boot = download(target.boot, NVS_ADDR)?;
     let main = download(target.main, MAIN_MAX)?;
@@ -175,6 +178,16 @@ fn flash(target: &str, serial: Option<&str>, progress: Progress) -> Result<Strin
     // 起動し直させる。失敗しても書き込みは済んでいるので、挿し直せば動く
     let _ = flasher.connection().reset();
     Ok(serial)
+}
+
+pub fn find_target(name: &str) -> Result<&'static Target, Failure> {
+    TARGETS.iter().find(|t| t.name == name).ok_or_else(|| "この端末の書き直しには対応していません".to_string().into())
+}
+
+/// 公開中のファームの版。取れなければ `None`
+pub fn published_version(target: &Target) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(&download(target.manifest, 64 * 1024).ok()?).ok()?;
+    Some(v.get("version")?.as_str()?.to_string())
 }
 
 /// 取ったファームの形。途中で切れた物・別の物 (404 のページ等) を書かない
@@ -210,7 +223,7 @@ fn download(url: &str, limit: usize) -> Result<Vec<u8>, String> {
 }
 
 /// つながっている端末 (ポート名, USB の情報)
-fn devices() -> Vec<(String, UsbPortInfo)> {
+pub fn devices() -> Vec<(String, UsbPortInfo)> {
     serialport::available_ports()
         .unwrap_or_default()
         .into_iter()
@@ -222,7 +235,7 @@ fn devices() -> Vec<(String, UsbPortInfo)> {
 }
 
 /// どの端末に書くか。まだ見えていなければ `Ok(None)`
-fn choose(found: Vec<(String, UsbPortInfo)>, serial: Option<&str>) -> Result<Option<(String, UsbPortInfo)>, Failure> {
+pub fn choose(found: Vec<(String, UsbPortInfo)>, serial: Option<&str>) -> Result<Option<(String, UsbPortInfo)>, Failure> {
     let id = |u: &UsbPortInfo| u.serial_number.clone().unwrap_or_default();
     if let Some(want) = serial {
         return Ok(found.into_iter().find(|(_, u)| id(u).eq_ignore_ascii_case(want)));

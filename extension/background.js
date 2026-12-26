@@ -791,27 +791,45 @@ async function printerInfo(msg, tabId) {
 // host はファームを取るのに最大 60 秒 × 2、端末を探すのに 40 秒、書くのに 30 秒ほどかける
 const FLASH_TIMEOUT_MS = 240_000;
 const FLASH_TARGETS = ['station-c6'];
-/** 書いている最中 (同時に 2 つ起動すると、同じ端末を取り合う) */
+/** 書いているか診断している最中 (同時に 2 つ起動すると、同じ端末を取り合う) */
 let flashing = false;
 
 /**
  * USB の端末のファームを書き直す (0.5.29〜)。鍵と血圧計の登録は残る。画面が閉じても書き終えるまで待つ (途中で切ると起動しない端末が残る)。
  * 端末が 2 台以上あれば `devices` に USB のシリアル番号を返すので、`serial` で選んで頼み直す
  */
-async function flashDevice({ target, serial = null }, onProgress = () => {}) {
+const flashDevice = (msg, onProgress = () => {}) =>
+  onDevice(
+    'flash_device',
+    msg,
+    (m) => {
+      if (m.type === 'flash_progress') onProgress(m.stage, m.percent);
+      if (m.type === 'flash_done') return { ok: true, serial: m.serial };
+    },
+    { timeoutMs: FLASH_TIMEOUT_MS, timeoutError: '書き込みが終わりませんでした。USB を挿し直して、もう一度やり直してください' },
+  );
+
+// host は端末を探して聞くのに 25 秒、公開中の版を取るのに最大 60 秒かける
+const DIAG_TIMEOUT_MS = 90_000;
+
+/** USB の端末を 1 回再起動させて状態を聞く (0.5.29〜。パネルからだけ) */
+const diagDevice = (msg) =>
+  onDevice('diag_device', msg, (m) => m.type === 'diag_done' && { ok: true, serial: m.serial, report: m.report }, {
+    timeoutMs: DIAG_TIMEOUT_MS,
+    timeoutError: '診断が終わりませんでした。USB を挿し直して、もう一度やり直してください',
+  });
+
+/** 端末のポートを使う要求を、同時に 1 つだけ host に頼む。失敗の形はどれも flash_error */
+async function onDevice(type, { target, serial = null }, parse, opt) {
   if (!FLASH_TARGETS.includes(target)) return { ok: false, error: 'invalid_target' };
   if (serial !== null && (typeof serial !== 'string' || !/^[0-9A-Fa-f:]{1,40}$/.test(serial))) return { ok: false, error: 'invalid_serial' };
-  if (flashing) return { ok: false, error: '書き込みの途中です。終わるまで待ってください' };
+  if (flashing) return { ok: false, error: '書き込みか診断の途中です。終わるまで待ってください' };
   flashing = true;
   try {
     return await askHost(
-      { type: 'flash_device', target, serial },
-      (m) => {
-        if (m.type === 'flash_progress') onProgress(m.stage, m.percent);
-        if (m.type === 'flash_done') return { ok: true, serial: m.serial };
-        if (m.type === 'flash_error') return { ok: false, error: m.message, devices: m.devices ?? [] };
-      },
-      { timeoutMs: FLASH_TIMEOUT_MS, timeoutError: '書き込みが終わりませんでした。USB を挿し直して、もう一度やり直してください' },
+      { type, target, serial },
+      (m) => (m.type === 'flash_error' ? { ok: false, error: m.message, devices: m.devices ?? [] } : parse(m)),
+      opt,
     );
   } finally {
     flashing = false;
@@ -899,7 +917,11 @@ reloadIfUpdatedOnDisk();
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'update_check') checkHostUpdate();
   // パネルから。途中経過と結果は storage.session の RECOVER_KEY
-  if (msg?.type === 'recover' && sender.id === chrome.runtime.id && !sender.tab) recover((onProgress) => flashDevice({ target: 'station-c6', serial: msg.serial ?? null }, onProgress));
+  if (msg?.type === 'recover' && sender.id === chrome.runtime.id && !sender.tab) {
+    const to = { target: 'station-c6', serial: msg.serial ?? null };
+    if (msg.kind === 'flash') recover('flash', (onProgress) => flashDevice(to, onProgress));
+    if (msg.kind === 'diag') recover('diag', () => diagDevice(to));
+  }
   if (msg?.type === 'recover_check' && sender.id === chrome.runtime.id && !sender.tab) {
     checkDevices()
       .then(sendResponse)

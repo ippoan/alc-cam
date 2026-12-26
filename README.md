@@ -64,7 +64,8 @@ WebRTC (P2P) で見る側へ届ける。alc-gw (Go の常駐アプリ) を置か
 | `extension/` | 拠点側の Chrome 拡張 (MV3)。配信は `background.js` (service worker)、`lib/config.js` が鍵の受け取りと担当カメラの取得、`panel.*` は状態表示。ID は `key` で `icmmpdjddlphkbokdalofdjpkcgfiggd` に固定 |
 | `host/src/phone_tenko.rs`・`extension/lib/phone-tenko.js` | 携帯で点呼のビーコンと受信 (BLE、0.5.28〜)。カメラの配信とは別の host のプロセス。`docs/host-protocol.md` の「携帯で点呼のビーコン」 |
 | `host/src/flash.rs` | USB の端末 (Station C6) のファームの書き直し (復旧、0.5.29〜)。espflash の部品で書く。`docs/extension-messages.md` の `flash_device` |
-| `extension/lib/recover.js`・`extension/flashing.*` | パネルの「Station C6 を復旧」(0.5.29〜)。点呼の画面を退かして書き、終わったら戻す |
+| `host/src/diag.rs` | USB の端末の診断 (0.5.29〜)。再起動させて、版・NFC・血圧計の登録・異常な再起動をまとめる |
+| `extension/lib/recover.js`・`extension/flashing.*` | パネルの「Station C6 を復旧」と「診断」(0.5.29〜)。点呼の画面を退かして動かし、終わったら戻す |
 | `test/` | 偽カメラ・cam-room のローカル版・見る側のページと、それらを通す `e2e.mjs` |
 | `crates/cam-sd/` | カメラの SD 録画の一覧・取り出し・時刻の扱い (I/O を持たない) |
 | `crates/cam-mp4/` | MP4 を再エンコードせずに切ってつなぐ (moov を読み、出力の頭と写す区間を返す。I/O を持たない) |

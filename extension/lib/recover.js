@@ -1,5 +1,5 @@
-// パネルの「Station C6 を復旧」(0.5.29〜)。点呼の画面が端末のポートを掴んでいると host が開けないので、画面をいったん
-// flashing.html に替え (= ページが閉じてポートを放す)、書き終わったら (失敗しても) flashing.js が履歴を 1 つ戻して元の画面に返す。
+// パネルの「Station C6 を復旧」と「診断」(0.5.29〜)。点呼の画面が端末のポートを掴んでいると host が開けないので、画面をいったん
+// flashing.html に替え (= ページが閉じてポートを放す)、終わったら (失敗しても) flashing.js が履歴を 1 つ戻して元の画面に返す。
 //
 // 権限は増やさない (URL でタブを探す tabs.query は権限が要る)。点呼の画面は 5 秒ごとに cam_status を送ってくるので、
 // 送り主のタブの番号を覚えておく。途中経過と結果は storage.session の RECOVER_KEY に置き、パネルと flashing.js が見る。
@@ -14,7 +14,7 @@ const TAB_SAVE_MS = 30_000;
 
 /** タブの番号 → 最後に送ってきた時刻 */
 const tabs = new Map();
-/** @type {null | {state: 'running' | 'done' | 'error', stage?: string, percent?: number, serial?: string, message?: string, devices?: string[]}} */
+/** @type {null | {kind: 'flash' | 'diag', state: 'running' | 'done' | 'error', stage?: string, percent?: number, serial?: string, message?: string, devices?: string[], report?: object}} */
 let job = null;
 
 const setJob = (j) => chrome.storage.session.set({ [RECOVER_KEY]: (job = j) });
@@ -24,7 +24,7 @@ const loaded = chrome.storage.session
   .then(async (s) => {
     for (const [id, at] of s[TABS_KEY] ?? []) if (!tabs.has(id)) tabs.set(id, at);
     // 書いている間に worker が止まった: host も終わっているので、待っている画面を返す
-    if (s[RECOVER_KEY]?.state === 'running') await setJob({ state: 'error', message: '書き込みが途中で止まりました。もう一度やり直してください' });
+    if (s[RECOVER_KEY]?.state === 'running') await setJob({ kind: s[RECOVER_KEY].kind, state: 'error', message: '途中で止まりました。もう一度やり直してください' });
   })
   .catch((e) => console.warn('recover', e));
 
@@ -42,14 +42,15 @@ export function notePwaTab(sender, now = Date.now()) {
 }
 
 /**
- * 点呼の画面を退かして書く
- * @param {(onProgress: (stage: string, percent: number) => void) => Promise<{ok: boolean, serial?: string, error?: string, devices?: string[]}>} flash
+ * 点呼の画面を退かして、書くか診断する
+ * @param {'flash' | 'diag'} kind
+ * @param {(onProgress: (stage: string, percent: number) => void) => Promise<{ok: boolean, serial?: string, error?: string, devices?: string[], report?: object}>} run
  */
-export async function recover(flash) {
+export async function recover(kind, run) {
   await loaded;
   if (job?.state === 'running') return;
   // 先に印を書く (flashing.js は running でなければすぐ戻る)
-  await setJob({ state: 'running' });
+  await setJob({ kind, state: 'running' });
   let r;
   try {
     const open = [...tabs].filter(([, at]) => Date.now() - at <= TAB_FRESH_MS).map(([id]) => id);
@@ -59,9 +60,9 @@ export async function recover(flash) {
     // 退かしたタブは忘れる (戻った画面がまた送ってくる)
     for (const id of open) tabs.delete(id);
     await saveTabs();
-    r = await flash((stage, percent) => setJob({ state: 'running', stage, percent }));
+    r = await run((stage, percent) => setJob({ kind, state: 'running', stage, percent }));
   } catch (e) {
     r = { ok: false, error: e.message };
   }
-  await setJob(r.ok ? { state: 'done', serial: r.serial } : { state: 'error', message: r.error, devices: r.devices ?? [] });
+  await setJob(r.ok ? { kind, state: 'done', serial: r.serial, report: r.report } : { kind, state: 'error', message: r.error, devices: r.devices ?? [] });
 }

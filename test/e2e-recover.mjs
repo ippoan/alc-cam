@@ -27,6 +27,11 @@ process.stdin.on('data', (d) => {
     const m = JSON.parse(buf.subarray(4, 4 + n));
     buf = buf.subarray(4 + n);
     if (m.type === 'flash_check') { out({ type: 'flash_devices', id: m.id, devices: [{ serial: 'AA:01', blinking: false }, { serial: 'AA:02', blinking: true }] }); continue; }
+    if (m.type === 'diag_device') {
+      const report = { version: '0.1.0+old', published: '0.1.0+new', flavor: 'timecard-c6', nfc: false, bp_bonded: true, bp_enabled: true, crash: null };
+      setTimeout(() => out({ type: 'diag_done', id: m.id, serial: 'AA:01', report }), 2000);
+      continue;
+    }
     if (m.type !== 'flash_device') continue;
     out({ type: 'flash_progress', id: m.id, stage: 'write', percent: 40 });
     setTimeout(() => out(m.serial ? { type: 'flash_done', id: m.id, serial: m.serial } : { type: 'flash_error', id: m.id, message: '2 台以上つながっています', devices: ['AA:01', 'AA:02'] }), 2000);
@@ -69,17 +74,17 @@ try {
     sw.evaluate((x) => new Promise((r) => chrome.runtime.onMessage.dispatch(x, { id: chrome.runtime.id }, r)), m));
   await panel.addInitScript(() => { chrome.runtime.sendMessage = (m) => globalThis.askBackground(m); });
   await panel.goto(`chrome-extension://${EXT_ID}/panel.html`);
-  const press = async (label) => {
-    const sent = panel.evaluate(() => new Promise((r) => {
+  const press = async (label, button = 'recover-start', running = '書いています 40%') => {
+    const sent = panel.evaluate((id) => new Promise((r) => {
       const send = chrome.runtime.sendMessage;
       chrome.runtime.sendMessage = async (m) => { chrome.runtime.sendMessage = send; r(m); };
-      document.getElementById('recover-start').click();
-    }));
+      document.getElementById(id).click();
+    }), button);
     const msg = await sent;
     await sw.evaluate((m) => chrome.runtime.onMessage.dispatch(m, { id: chrome.runtime.id }, () => {}), msg);
     for (const p of [tab, popup]) await p.waitForURL(`chrome-extension://${EXT_ID}/flashing.html`, { timeout: 1500 });
     assert.equal(await panel.locator('#recover-start').isDisabled(), true);
-    await panel.waitForFunction(() => document.getElementById('recover-st').textContent.startsWith('書いています 40%'));
+    await panel.waitForFunction((t) => document.getElementById('recover-st').textContent.startsWith(t), running);
     if (process.env.SHOTS) {
       await tab.screenshot({ path: path.join(process.env.SHOTS, `flashing-${label}.png`) });
       await panel.screenshot({ path: path.join(process.env.SHOTS, `panel-running-${label}.png`) });
@@ -97,6 +102,8 @@ try {
   for (const p of [tab, popup]) await p.evaluate((id) => chrome.runtime.sendMessage(id, { type: 'cam_status' }), EXT_ID);
   assert.equal(await press('done'), '書き直しました (AA:02)');
   assert.equal(await panel.locator('#recover-serial').isHidden(), true);
+  for (const p of [tab, popup]) await p.evaluate((id) => chrome.runtime.sendMessage(id, { type: 'cam_status' }), EXT_ID);
+  assert.match(await press('diag', 'recover-diag', '診断しています'), /公開中の 0\.1\.0\+new と違います[^]*NFC: 見つかりません[^]*血圧計: 登録あり\n異常な再起動: 記録なし/);
   console.log('OK');
 } finally {
   await ctx.close();
