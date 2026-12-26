@@ -28,7 +28,7 @@ process.stdin.on('data', (d) => {
     buf = buf.subarray(4 + n);
     if (m.type === 'flash_check') { out({ type: 'flash_devices', id: m.id, devices: [{ serial: 'AA:01', blinking: false }, { serial: 'AA:02', blinking: true }] }); continue; }
     if (m.type === 'diag_device') {
-      const report = { version: '0.1.0+old', published: '0.1.0+new', flavor: 'timecard-c6', nfc: false, bp_bonded: true, bp_enabled: true, crash: null };
+      const report = { version: '0.1.0+old', published: '0.1.0+new', flavor: 'timecard-c6', nfc: false, bp_bonded: true, bp_enabled: true, crash: null, boot_log: true };
       setTimeout(() => out({ type: 'diag_done', id: m.id, serial: 'AA:01', report }), 2000);
       continue;
     }

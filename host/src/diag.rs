@@ -38,8 +38,28 @@ fn diagnose(target: &str, serial: Option<&str>) -> Result<(String, DiagReport), 
     let published = thread::spawn(move || published_version(target));
     let (serial, text) = talk(serial)?;
     let mut report = parse(&text);
+    // 起動の行を読み逃すことがある (0.5.31 の実機で 4 回に 1 回。記録も起動 1 回の分であふれて残らない)。1 度だけやり直す
+    if report.nfc.is_none() || report.bp_bonded.is_none() {
+        if let Ok((_, text)) = talk(Some(&serial).filter(|s| !s.is_empty()).map(String::as_str)) {
+            report = merge(parse(&text), report);
+        }
+    }
     report.published = published.join().ok().flatten();
     Ok((serial, report))
+}
+
+/// 後の診断を使い、分からなかった所だけ前の物で補う
+fn merge(new: DiagReport, old: DiagReport) -> DiagReport {
+    DiagReport {
+        version: new.version.or(old.version),
+        published: None,
+        flavor: new.flavor.or(old.flavor),
+        nfc: new.nfc.or(old.nfc),
+        bp_bonded: new.bp_bonded.or(old.bp_bonded),
+        bp_enabled: new.bp_enabled.or(old.bp_enabled),
+        crash: new.crash.or(old.crash),
+        boot_log: new.boot_log || old.boot_log,
+    }
 }
 
 /// 端末を再起動させて聞き、出てきた文字を全部返す
@@ -171,6 +191,7 @@ fn parse(text: &str) -> DiagReport {
         nfc,
         bp_bonded,
         bp_enabled: line(text, "OMRON BP=").map(|v| v.starts_with('1')),
+        boot_log: dump.iter().any(|l| boot(l).is_some()),
         // 端末の `is_crash_reset` と同じ種類。新しい順に最初の 1 つ
         crash: dump.iter().rev().filter_map(|l| boot(l)).find(|r| {
             matches!(r.as_str(), "panic" | "int_wdt" | "task_wdt" | "wdt" | "brownout" | "pwr_glitch" | "cpu_lockup")
@@ -198,6 +219,7 @@ mod tests {
             bp_bonded: Some(false),
             bp_enabled: Some(true),
             crash: Some("panic".into()),
+            boot_log: true,
         };
         assert_eq!(parse(REAL), want);
     }
@@ -209,6 +231,15 @@ mod tests {
         assert_eq!(parse("ESP-ROM\nInvalid header\n"), DiagReport::default());
         // 途中まで届いた行は読まない
         assert_eq!(line("DEVICE timecard VER=0.1", "DEVICE "), None);
+    }
+
+    #[test]
+    fn a_second_look_fills_what_was_missed() {
+        // 記録があふれて区切り行が無い: 異常な再起動は「無い」とは言えない
+        let missed = parse("DEVICE timecard VER=1 FLAVOR=timecard-c6\nOMRON BP=0\nLOGDUMP BEGIN\nLOGDUMP EVT HEAP 1\nLOGDUMP END 1\n");
+        assert_eq!((missed.nfc, missed.bp_bonded, missed.boot_log), (None, None, false));
+        let got = merge(parse("EVT NFC_INIT_NG rc=-3\nEVT BP_BOND none rec=0 listed=0\n"), missed);
+        assert_eq!((got.version.as_deref(), got.nfc, got.bp_bonded, got.bp_enabled), (Some("1"), Some(false), Some(false), Some(false)));
     }
 
     #[test]

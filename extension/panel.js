@@ -151,7 +151,7 @@ function diagLabel({ serial, report: r }) {
     `ファーム: ${r.version ?? '分かりません'}${old ? ` (公開中の ${r.published} と違います)` : r.published ? ' (公開中の版)' : ' (公開中の版は取れませんでした)'}`,
     `NFC: ${{ true: '使えます', false: '見つかりません。NFC の線を確かめてください' }[r.nfc] ?? '分かりません'}`,
     `血圧計: ${{ true: '登録あり', false: '登録なし' }[r.bp_bonded] ?? '分かりません'}${r.bp_enabled === false ? ' (使わない設定)' : ''}`,
-    `異常な再起動: ${r.crash ? `記録あり (${r.crash})` : '記録なし'}`,
+    `異常な再起動: ${r.crash ? `記録あり (${r.crash})` : r.boot_log ? '記録なし' : '分かりません (起動の記録が残っていません)'}`,
   ];
   return [lines.filter(Boolean).join('\n'), other || old || r.nfc === false || r.crash ? 'warn' : 'ok'];
 }
