@@ -1,4 +1,4 @@
-// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'})・印刷の口 ({type:'print_pdf'}・{type:'printer_info'})・端末の復旧の口 ({type:'flash_device'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
+// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'})・印刷の口 ({type:'print_pdf'}・{type:'printer_info'})・端末の復旧の口 ({type:'flash_device'})・Windows のログの口 ({type:'windows_log_read'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
 //
 //   node --test test/legacy-alc.test.mjs      (npm install は要らない)
 //
@@ -233,6 +233,65 @@ test('フォルダを選ぶ窓: dir の形が違えば host を起動しない',
 test('alc の画面以外からは受けない', async () => {
   assert.deepEqual(await ask({ type: 'legacy_alc_pick', dir: '' }, 'https://example.com'), { ok: false, error: 'origin' });
   assert.deepEqual(await ask({ type: 'legacy_alc_read', dir: 'C:\\x' }, 'https://example.com'), { ok: false, error: 'origin' });
+  assert.equal(ports.length, 0);
+});
+
+// ---- Windows のログ ({type:'windows_log_read'}) ----
+
+const LOG = { type: 'windows_log_read', from_ms: 1_798_538_400_000, to_ms: 1_798_542_000_000 };
+
+test('Windows のログ: 期間だけを host へ渡し、答えを返して切る', async () => {
+  // 種類やログの名前を付けても host へは渡らない
+  const answer = ask({ ...LOG, channel: 'Security' });
+  await tick();
+  const [port] = ports;
+  const [{ id, ...sent }] = port.sent;
+  assert.deepEqual(sent, LOG);
+  const events = [{ at_ms: 1_798_541_761_000, provider: 'EventLog', event_id: 6008, level: 2, message: 'x' }];
+  port.onMessage.emit({ type: 'windows_log', id: 'ほかの要求', events: [], truncated: false });
+  assert.equal(port.closed, 0);
+  port.onMessage.emit({ type: 'windows_log', id, events, truncated: true });
+  assert.deepEqual(await answer, { ok: true, events, truncated: true });
+  assert.equal(port.closed, 1);
+});
+
+test('Windows のログ: host の失敗・古い host', async () => {
+  let answer = ask(LOG);
+  await tick();
+  ports[0].onMessage.emit({ type: 'windows_log_error', id: ports[0].sent[0].id, message: '開けません' });
+  assert.deepEqual(await answer, { ok: false, error: '開けません' });
+  assert.equal(ports[0].closed, 1);
+  answer = ask(LOG);
+  await tick();
+  ports[1].onMessage.emit({ type: 'log', message: '読めないメッセージ: unknown variant' });
+  assert.match((await answer).error, /host を更新してください/);
+  assert.equal(ports[1].closed, 1);
+});
+
+test('Windows のログ: 20 秒答えが無ければ諦める', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let got;
+    const answer = ask(LOG).then((r) => (got = r));
+    await tick();
+    mock.timers.tick(19_999);
+    await tick();
+    assert.equal(got, undefined);
+    mock.timers.tick(1);
+    await answer;
+    assert.equal(got.ok, false);
+    assert.equal(ports[0].closed, 1);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('Windows のログ: 期間の形が違う・alc の画面以外なら host を起動しない', async () => {
+  const from = LOG.from_ms;
+  for (const [from_ms, to_ms] of [[undefined, undefined], [from, from], [from, from - 1], [-1, 1], [from + 0.5, from + 2], [String(from), from + 1], [from, from + 48 * 3600 * 1000 + 1], [0, Infinity]]) {
+    assert.equal((await ask({ type: 'windows_log_read', from_ms, to_ms })).ok, false);
+  }
+  assert.deepEqual(await ask(LOG, 'https://example.com'), { ok: false, error: 'origin' });
   assert.equal(ports.length, 0);
 });
 
