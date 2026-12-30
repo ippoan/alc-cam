@@ -141,6 +141,9 @@ pub enum In {
     Beacon { value: String, until_ms: u64 },
     /// この PC で携帯で点呼が使えるか (0.5.28〜)。答えは `phone_tenko_status`。config は要らない
     PhoneTenkoStatus { id: String },
+    /// この PC の Windows の System ログのうち、USB・電源・起動・ドライバ・ネットワークの行を読む (0.5.33〜。`win_log`)。期間は UTC の
+    /// ミリ秒で、幅は 48 時間まで。答えは `windows_log` か `windows_log_error`。config は要らない (拡張がこのためだけに起動する)
+    WindowsLogRead { id: String, from_ms: i64, to_ms: i64 },
 }
 
 fn default_true() -> bool {
@@ -210,6 +213,19 @@ pub struct LegacyAlcSkipped {
     pub folder: &'static str,
     pub date: String,
     pub reason: String,
+}
+
+/// Windows のログの 1 行 (`windows_log`)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WindowsEvent {
+    /// UTC のミリ秒
+    pub at_ms: i64,
+    pub provider: String,
+    pub event_id: u32,
+    /// Windows の値のまま (1 = 重大、2 = エラー、3 = 警告、4 = 情報、0 = 指定なし)
+    pub level: u8,
+    /// 説明の文 (名前・MAC アドレスは伏せてある)。引けなければ記録の値か空
+    pub message: String,
 }
 
 /// 携帯の答え 1 つの、1 秒ぶんのまとめ (`heard`)。16 進はどれも小文字
@@ -335,6 +351,9 @@ pub enum Out {
     State { on: bool, message: Option<String> },
     /// `phone_tenko_status` の答え
     PhoneTenkoStatus { id: String, supported: bool, message: Option<String> },
+    /// `windows_log_read` の答え (0.5.33〜)。新しい順。`truncated` は、上限で古い方を落としたか、時間切れで古い方を読み切れなかった
+    WindowsLog { id: String, events: Vec<WindowsEvent>, truncated: bool },
+    WindowsLogError { id: String, message: String },
 }
 
 /// 1 通読む。stdin が閉じたら `Ok(None)` (= 拡張が閉じた。host は TEARDOWN して終わる)
@@ -400,6 +419,8 @@ mod tests {
         data.extend(frame(r#"{"type":"printer_info","id":"i2"}"#));
         data.extend(frame(r#"{"type":"beacon","value":"0011223344556677","until_ms":1800000000000}"#));
         data.extend(frame(r#"{"type":"phone_tenko_status","id":"s1"}"#));
+        data.extend(frame(r#"{"type":"windows_log_read","id":"w1","from_ms":1798538400000,"to_ms":1798542000000}"#));
+        data.extend(frame(r#"{"type":"windows_log_read","id":"w2","from_ms":0.5,"to_ms":1}"#));
         data.extend(frame(r#"{"type":"nope"}"#));
         let mut r = data.as_slice();
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Config { rtsp_url: "rtsp://c/s".into(), stun: "s:1".into(), name: String::new() })));
@@ -486,6 +507,9 @@ mod tests {
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::Beacon { value: "0011223344556677".into(), until_ms: 1_800_000_000_000 })));
         assert_eq!(read(&mut r).unwrap(), Some(Ok(In::PhoneTenkoStatus { id: "s1".into() })));
+        // windows_log_read (0.5.33〜): 期間は整数だけ (拡張が先に断る)
+        assert_eq!(read(&mut r).unwrap(), Some(Ok(In::WindowsLogRead { id: "w1".into(), from_ms: 1_798_538_400_000, to_ms: 1_798_542_000_000 })));
+        assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         // 知らない type
         assert!(matches!(read(&mut r).unwrap(), Some(Err(_))));
         assert_eq!(read(&mut r).unwrap(), None);
@@ -569,5 +593,17 @@ mod tests {
         let mut out = Vec::new();
         write(&mut out, &Out::PhoneTenkoStatus { id: "s1".into(), supported: false, message: Some("x".into()) }).unwrap();
         assert_eq!(&out[4..], br#"{"type":"phone_tenko_status","id":"s1","supported":false,"message":"x"}"#);
+
+        let mut out = Vec::new();
+        let events = vec![WindowsEvent { at_ms: 5, provider: "EventLog".into(), event_id: 6008, level: 2, message: "x".into() }];
+        write(&mut out, &Out::WindowsLog { id: "w1".into(), events, truncated: false }).unwrap();
+        assert_eq!(
+            &out[4..],
+            br#"{"type":"windows_log","id":"w1","events":[{"at_ms":5,"provider":"EventLog","event_id":6008,"level":2,"message":"x"}],"truncated":false}"#
+        );
+
+        let mut out = Vec::new();
+        write(&mut out, &Out::WindowsLogError { id: "w1".into(), message: "x".into() }).unwrap();
+        assert_eq!(&out[4..], br#"{"type":"windows_log_error","id":"w1","message":"x"}"#);
     }
 }

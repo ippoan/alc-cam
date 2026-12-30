@@ -20,6 +20,7 @@
 | `{ type: 'printer_info', printer }` | `{ ok: true, model, formats }` / `{ ok: false, error }` | 0.5.27〜 |
 | `{ type: 'flash_device', target, serial }` | `{ ok: true, serial }` / `{ ok: false, error, devices? }` | 0.5.30〜 |
 | `{ type: 'phone_tenko_status' }` | `{ ok: true, supported, message }` / `{ ok: false, error }` | 0.5.28〜 |
+| `{ type: 'windows_log_read', from_ms, to_ms }` | `{ ok: true, events, truncated }` / `{ ok: false, error }` | 0.5.33〜 |
 
 このほか、`chrome.runtime.connect(拡張ID, { name: 'phone-tenko' })` でつなぎ続ける口が 1 つある (0.5.28〜。下の「`phone-tenko`」)。
 
@@ -139,6 +140,32 @@ Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
   5 分を超えた service worker を止めるため
 - 頼んだ画面のタブが閉じたら窓も閉じる (画面の読み込み直しでは閉じない)
 - 0.5.19 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.19 までの host は `{ ok: false, error: '…host を更新してください' }`
+
+## `windows_log_read` (0.5.33〜)
+
+この PC の Windows の System ログから、USB・電源・スリープ・起動・ドライバ・ネットワークの行だけを読んで返す (Refs ippoan/alc-app#1324)。
+拡張はこのためだけに host を 1 回起動し、答えが来たら切る。どこにも保存しない。Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
+
+```json
+{ "ok": true,
+  "events": [{ "at_ms": 1798541761000, "provider": "EventLog", "event_id": 6008, "level": 2, "message": "以前のシステム シャットダウンは…" }],
+  "truncated": false }
+```
+
+- `from_ms`・`to_ms` は UTC のミリ秒の整数で、幅は 48 時間まで (違えば host を起動せずに `{ ok: false, error }`)。選べるのは期間だけで、
+  ログの名前や送り元は指定できない
+- `events` は新しい順。`level` は Windows の値のまま (1 = 重大、2 = エラー、3 = 警告、4 = 情報、0 = 指定なし)。`message` は説明の文で、
+  引けなければ記録の値か空。種類を見分けるときは文でなく `provider` と `event_id` を使う (文は Windows の言語と版で変わる)
+- `truncated: true` は、上限 (500 件・JSON で 700KB) で古い方を落としたか、10 秒で古い方を読み切れなかった。期間を狭めて頼み直す
+- 読む送り元と伏せ字の決まりは `docs/host-protocol.md` の「Windows のログ」
+- 20 秒答えが無ければ `{ ok: false, error }`。0.5.32 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.32 までの host は
+  `{ ok: false, error: '…host を更新してください' }`
+
+読むときの注意:
+
+- **USB の行が無い ≠ USB は止まっていない**。Windows 7 は USB シリアルの切断や無応答を System ログに普通は残さない (実機では未確認)。
+  分かるのは主に、PC の側が止まった・眠った・起動し直したことを示す行があったかまで
+- **LAN のドライバの行は拾わない** (送り元の名前が機種ごとに違う)。有線の抜けは分からないことが多い
 
 ## `print_pdf` (0.5.22〜)
 
