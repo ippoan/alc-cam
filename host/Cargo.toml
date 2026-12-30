@@ -4,7 +4,7 @@
 # シグナリング (cf-alc-signaling の /cam-room) は拡張が持ち、ここへは stdin/stdout の JSON で中継される。
 [package]
 name = "alc-cam-host"
-version = "0.5.33"
+version = "0.5.34"
 edition = "2021"
 publish = false
 
@@ -36,9 +36,10 @@ cam-idis = { path = "../crates/cam-idis" }
 cam-sd = { path = "../crates/cam-sd" }
 cam-mp4 = { path = "../crates/cam-mp4" }
 
-# 今日の日付 (`legacy_alc.rs` の GetLocalTime) と、Windows のログ (`win_log.rs`) と、フォルダを選ぶ窓 (`legacy_pick.rs`) と、画面共有のポインタ (`pointer/win.rs`)。本物のカーソルを動かして押し (SetCursorPos・SendInput)、押した所に波紋の窓を出す
+# 今日の日付 (`legacy_alc.rs` の GetLocalTime) と、Windows のログ (`win_log.rs`) と、つながっている機械の一覧 (`usb_ports.rs`) と、フォルダを選ぶ窓 (`legacy_pick.rs`) と、画面共有のポインタ (`pointer/win.rs`)。本物のカーソルを動かして押し (SetCursorPos・SendInput)、押した所に波紋の窓を出す
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",

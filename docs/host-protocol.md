@@ -35,6 +35,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `diag_device` | `id`, `target`, `serial` | USB の端末を 1 回再起動させて状態を聞く (0.5.30〜。`diag.rs`)。引数は `flash_device` と同じ。答えは `diag_done` か `flash_error` |
 | `beacon` / `phone_tenko_status` | `value`, `until_ms` / `id` | 携帯で点呼のビーコンを出す (差し替えも同じ)・この PC で使えるか (0.5.28〜)。下の「携帯で点呼のビーコン」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `windows_log_read` | `id`, `from_ms`, `to_ms` | この PC の Windows の System ログの、USB・電源などの行を読む (0.5.33〜)。下の「Windows のログ」。拡張はこれだけのために host を起動する (`config` は送らない) |
+| `usb_ports` | `id` | この PC につながっている COM ポートと USB の機械を並べる (0.5.34〜)。下の「つながっている機械」。拡張はこれだけのために host を起動する (`config` は送らない) |
 | `update_check` | `chrome` (Chrome の版の頭の数、0.5.21〜。分からなければ無し) | 6 時間ごととパネルの「今すぐ確認」。配信中は動いている host へ。host が動いていなければ (停止・待機・担当カメラ待ち) 拡張はこれだけのために起動し (`config` は送らない = RTSP は張らない)、`update` の答えが来たら切る |
 
 知らない `viewer_id` の `sdp_answer` / `ice_candidate` は無視して `log` を返す。上限を超える `start` は断って `peer` (`closed: true`) を返す (0.4.6 までは `log`)。
@@ -58,6 +59,7 @@ host は `config` を受けたらすぐカメラの RTSP を張る。拡張が p
 | `diag_done` | `id`, `serial`, `report` | `diag_device` の答え (0.5.30〜)。`report` は `version` (動いている版)・`published` (公開中の版)・`flavor`・`nfc` (使えるか)・`bp_bonded` (血圧計の登録)・`bp_enabled`・`crash` (記録に残る直近の異常な再起動の理由)・`boot_log` (起動の記録が残っているか。false なら `crash` が null でも無かったとは言えない)。分からない物は null |
 | `heard` / `state` / `phone_tenko_status` | `answers` / `on`, `message` / `id`, `supported`, `message` | 携帯で点呼 (0.5.28〜)。下の「携帯で点呼のビーコン」 |
 | `windows_log` / `windows_log_error` | `id` ほか | `windows_log_read` の答え (0.5.33〜)。下の「Windows のログ」 |
+| `usb_ports` / `usb_ports_error` | `id` ほか | `usb_ports` の答え (0.5.34〜)。下の「つながっている機械」 |
 | `restart` | `message` | (0.4.6〜) 自己更新で exe を入れ替えたので、見る人が居ない今のうちに TEARDOWN して終わる。拡張は待たずに起動し直す (古い拡張は知らない type を捨て、落ちたものとして 1 秒後に起動し直す) |
 | `update` | `state`, `current`, `latest`, `message`, `extension_deferred`, `extension_on_idle`, `extension_installed` | 自己更新 (`host/src/update.rs`、host の exe と拡張のフォルダ)。`state` は `checking` → `latest` (最新) / `installed` (`latest` の版を入れた。host は見る人が居ないときに `restart` して新しい exe で起動し直す、拡張はディスクの manifest.json の版が変わるので拡張が読み込み直す) / `deferred` (見る人が居るので拡張は後で) / `failed` (今の版のまま) / `unsupported` (Windows 以外)。`message` は人が読む説明。`extension_deferred` (0.4.5〜): 新しい拡張を見る人が居る間は待たせた。`extension_on_idle` (0.4.9〜): その拡張は host が見る人 0 人になった巡で自分から入れるので、拡張は 2 分後の確認し直しを予約しない (`false` か無い = 0.4.8 までの host。拡張は 2 分後に確認し直す)。`extension_installed` (0.4.9〜): この確認で拡張のフォルダを入れ替えたか、版はそのままで manifest をこの PC の Chrome に合わせて書き換えた (0.5.21〜。114 未満なら `sidePanel` の権限と `side_panel` を除き、114 以降なら戻す。違うときだけ)。拡張は見る人が居ても読み込み直す (host が見る人 0 人を確かめたか、見る側の強制) |
 
@@ -400,6 +402,28 @@ host は次の設定ファイルを使う: exe の隣の `idis.json`
 - 中身はログにも文言にも出さない
 - **USB の行が無い ≠ USB は止まっていない**。Windows 7 は USB シリアルの切断や無応答を System ログに普通は残さない (実機では未確認)。
   LAN のドライバは拾わないので、有線の抜けは分からないことが多い
+
+## つながっている機械 (0.5.34〜。`host/src/usb_ports.rs`)
+
+拡張の `usb_ports` (`docs/extension-messages.md`) から。Windows 7 向けの host にも入っている。Windows だけ (他では `usb_ports_error`)。
+
+| 向き | type | 中身 |
+|---|---|---|
+| 拡張 → host | `usb_ports` | `id` |
+| host → 拡張 | `usb_ports` | `id`, `ports: [{port, vid, pid, interface, name, problem}]` (取れない値は `null`) |
+| host → 拡張 | `usb_ports_error` | `id`, `message` |
+
+- 使うのは CfgMgr32 の 5 つだけ (どれも Windows 2000 から): `CM_Get_Device_ID_List_SizeW`・`CM_Get_Device_ID_ListW`・`CM_Locate_DevNodeW`・
+  `CM_Get_DevNode_Status`・`CM_Get_DevNode_Registry_PropertyW`。読むだけで、ポートを開く・リセットはしない
+- 返すのは、今つながっているもののうち次の 3 つ。`serialport` の一覧は問題のある機器を飛ばすので使わない
+  - Ports クラスの全部
+  - `USB\` で始まり VID が `303A` のもの全部
+  - `USB\` で始まり問題の番号が 0 でないもの (状態を取れないものも)。記述子が読めない機械は `USB\VID_0000&PID_0000` で出るため
+- `port` は表示名の `(COM5)` から、`vid`・`pid`・`interface` は機器の ID から取る。機器の ID とシリアル番号は、答えにもログにも文言にも出さない
+- 1 台でも調べられなければ、欠けた一覧を返さずに `usb_ports_error` (調べている間に抜けた機器は飛ばす)
+- **Windows 7 では、303A:1001 の Interface 0 以外の行が問題 28 (ドライバなし) でも正常な見込み** (実機では未確認)。COM の付く
+  Interface 0 の行で判定する
+- **一覧に出て問題 0 でも、機械が固まっていないとは言えない**。PC から見えているだけで、機械が答えるかは分からない
 
 ## 印刷 (0.5.22〜。`host/src/print.rs`)
 

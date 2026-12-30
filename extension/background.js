@@ -60,6 +60,9 @@
 // Windows のログ (0.5.33〜): {type:'windows_log_read', from_ms, to_ms} で、この PC の System ログのうち USB・電源・起動・ドライバ・ネットワークの
 // 行だけを host に読ませる。種類は host が決めていて、選べるのは期間だけ。docs/extension-messages.md
 //
+// つながっている機械 (0.5.34〜): {type:'usb_ports'} で、この PC の COM ポートと USB の機械 (VID/PID・問題の番号) を host に並べさせる。
+// シリアル番号は返さない。docs/extension-messages.md
+//
 // 自己更新: 6 時間ごと (最初は 10 分後) とパネル・点呼の画面の「今すぐ確認」で host に update_check を送る。
 // 配信中なら動いている host へ、そうでなければ (停止・待機・担当カメラ待ち) 確認のためだけに起動し、答えが来たら切る。
 // host は自分の exe と、この拡張のフォルダ (%LOCALAPPDATA%\alc-cam\extension、見る人が居ない時だけ) を Release の版に入れ替える。
@@ -709,7 +712,7 @@ function askHost(msg, parse, { timeoutMs, timeoutError, tabId }) {
       // 頼んだのはこの 1 通だけなので、読めないと言われたら要求を知らない古い host
       if (m.type === 'log' && m.message?.startsWith('読めないメッセージ')) fail('host が古いので使えません。host を更新してください');
       if (m.id !== id) return;
-      if (['legacy_alc_error', 'print_error', 'windows_log_error'].includes(m.type)) return fail(m.message);
+      if (['legacy_alc_error', 'print_error', 'windows_log_error', 'usb_ports_error'].includes(m.type)) return fail(m.message);
       const r = parse(m);
       if (r) finish(r);
     });
@@ -880,6 +883,18 @@ async function readWindowsLog({ from_ms: from, to_ms: to }, tabId) {
   );
 }
 
+// ---- つながっている機械 ------------------------------------------------------
+
+const USB_PORTS_TIMEOUT_MS = 10_000;
+
+/** この PC につながっている COM ポートと USB の機械 (0.5.34〜) */
+const usbPorts = (tabId) =>
+  askHost(
+    { type: 'usb_ports' },
+    (m) => m.type === 'usb_ports' && { ok: true, ports: m.ports },
+    { timeoutMs: USB_PORTS_TIMEOUT_MS, timeoutError: 'host から答えがありません', tabId },
+  );
+
 async function onExternal(msg, sender) {
   // 鍵 (parseTokenMessage が origin も確かめる)
   const t = parseTokenMessage(msg, sender);
@@ -901,6 +916,7 @@ async function onExternal(msg, sender) {
   if (msg?.type === 'flash_device') return flashDevice(msg);
   if (msg?.type === 'phone_tenko_status') return phoneTenkoStatus(sender.tab?.id);
   if (msg?.type === 'windows_log_read') return readWindowsLog(msg, sender.tab?.id);
+  if (msg?.type === 'usb_ports') return usbPorts(sender.tab?.id);
   if (msg?.type === 'cam_status') return { ok: true, status: await snapshot() };
   // IDIS の NVR の録画 (0.5.9〜。パネルの欄と同じ idisRequest)。Windows 7 (サイドパネルの無い Chrome) では使わない
   if (msg?.type === 'cam_idis') {

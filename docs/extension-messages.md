@@ -21,6 +21,7 @@
 | `{ type: 'flash_device', target, serial }` | `{ ok: true, serial }` / `{ ok: false, error, devices? }` | 0.5.30〜 |
 | `{ type: 'phone_tenko_status' }` | `{ ok: true, supported, message }` / `{ ok: false, error }` | 0.5.28〜 |
 | `{ type: 'windows_log_read', from_ms, to_ms }` | `{ ok: true, events, truncated }` / `{ ok: false, error }` | 0.5.33〜 |
+| `{ type: 'usb_ports' }` | `{ ok: true, ports }` / `{ ok: false, error }` | 0.5.34〜 |
 
 このほか、`chrome.runtime.connect(拡張ID, { name: 'phone-tenko' })` でつなぎ続ける口が 1 つある (0.5.28〜。下の「`phone-tenko`」)。
 
@@ -166,6 +167,37 @@ Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
 - **USB の行が無い ≠ USB は止まっていない**。Windows 7 は USB シリアルの切断や無応答を System ログに普通は残さない (実機では未確認)。
   分かるのは主に、PC の側が止まった・眠った・起動し直したことを示す行があったかまで
 - **LAN のドライバの行は拾わない** (送り元の名前が機種ごとに違う)。有線の抜けは分からないことが多い
+
+## `usb_ports` (0.5.34〜)
+
+この PC に今つながっている COM ポートと USB の機械を並べる (Refs ippoan/alc-app#1324)。読むだけで、ポートは開かない。引数は無い。
+拡張はこのためだけに host を 1 回起動し、答えが来たら切る。Chrome 109 (Windows 7)・担当カメラの無い PC でも使える。
+
+```json
+{ "ok": true,
+  "ports": [
+    { "port": "COM5", "vid": "303A", "pid": "1001", "interface": "00", "name": "USB シリアル デバイス (COM5)", "problem": 0 },
+    { "port": null, "vid": "0000", "pid": "0000", "interface": null, "name": "不明なデバイス", "problem": 43 }] }
+```
+
+- `port` は `COM5` の形。COM が付いていなければ `null`
+- `vid`・`pid` は 4 桁の 16 進の大文字、`interface` は機器の ID の `MI_xx` の 2 桁。無ければ `null`
+- `name` は Windows の表示名、無ければ説明の文 (どちらも無ければ空)。MAC アドレスは `***` にする
+- `problem` はデバイス マネージャーの問題の番号 (0 = 正常)。状態を取れなければ `null` (正常という意味ではない)
+- 入るのは、COM ポート (Ports クラス) の全部、VID `303A` の USB の機器の全部、ほかの USB の機器のうち `problem` が 0 でないもの。
+  1 台の機械が何行にもなることがある (まとめない)
+- シリアル番号と機器の ID は返さない
+- 空の配列は、調べられて 1 台も無かったときだけ。調べられなければ `{ ok: false, error }`
+- 10 秒答えが無ければ `{ ok: false, error }`。0.5.33 までの拡張は `{ ok: false, error: 'unknown' }`、0.5.33 までの host は
+  `{ ok: false, error: '…host を更新してください' }`
+
+読むときの注意:
+
+- **Windows 7 では、303A:1001 の Interface 0 以外の行が問題 28 (ドライバなし) でも正常な見込み** (実機では未確認)。COM の付く
+  Interface 0 の行で判定する
+- **一覧に出て問題 0 でも、機械が固まっていないとは言えない**。PC から見えているだけで、機械が答えるかは分からない
+- **線や機械の不調で USB の記述子が読めないと、元の VID でなく `0000`:`0000` の「不明なデバイス」で出る**。303A の行が無くても、
+  この行があれば USB ごと消えたわけではない
 
 ## `print_pdf` (0.5.22〜)
 

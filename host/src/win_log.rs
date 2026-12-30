@@ -312,7 +312,7 @@ fn hide_name(text: &str, name: &str) -> String {
 }
 
 /// `00-11-22-33-44-55`・`00:11:…`・`001122334455`・`0x001122334455` (DHCP の文)
-fn hide_macs(text: &str) -> String {
+pub(crate) fn hide_macs(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {

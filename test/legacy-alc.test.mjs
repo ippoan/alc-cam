@@ -1,4 +1,4 @@
-// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'})・印刷の口 ({type:'print_pdf'}・{type:'printer_info'})・端末の復旧の口 ({type:'flash_device'})・Windows のログの口 ({type:'windows_log_read'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
+// 拡張の旧アルコール検知機の口 ({type:'legacy_alc_read'}・{type:'legacy_alc_pick'})・印刷の口 ({type:'print_pdf'}・{type:'printer_info'})・端末の復旧の口 ({type:'flash_device'})・Windows のログの口 ({type:'windows_log_read'})・つながっている機械の口 ({type:'usb_ports'}) と、worker の起き直しをまたぐ状態・更新の後の読み込み直しの単体テスト。chrome を偽物にして background.js をそのまま読み込む:
 //
 //   node --test test/legacy-alc.test.mjs      (npm install は要らない)
 //
@@ -292,6 +292,58 @@ test('Windows のログ: 期間の形が違う・alc の画面以外なら host 
     assert.equal((await ask({ type: 'windows_log_read', from_ms, to_ms })).ok, false);
   }
   assert.deepEqual(await ask(LOG, 'https://example.com'), { ok: false, error: 'origin' });
+  assert.equal(ports.length, 0);
+});
+
+// ---- つながっている機械 ({type:'usb_ports'}) ----
+
+test('つながっている機械: 答えを返して切る', async () => {
+  const answer = ask({ type: 'usb_ports', port: 'COM5' });
+  await tick();
+  const [port] = ports;
+  const [{ id, ...sent }] = port.sent;
+  assert.deepEqual(sent, { type: 'usb_ports' });
+  const list = [{ port: 'COM5', vid: '303A', pid: '1001', interface: '00', name: 'USB Serial Device (COM5)', problem: 0 }];
+  port.onMessage.emit({ type: 'usb_ports', id: 'ほかの要求', ports: [] });
+  assert.equal(port.closed, 0);
+  port.onMessage.emit({ type: 'usb_ports', id, ports: list });
+  assert.deepEqual(await answer, { ok: true, ports: list });
+  assert.equal(port.closed, 1);
+});
+
+test('つながっている機械: host の失敗・古い host', async () => {
+  let answer = ask({ type: 'usb_ports' });
+  await tick();
+  ports[0].onMessage.emit({ type: 'usb_ports_error', id: ports[0].sent[0].id, message: '調べられません' });
+  assert.deepEqual(await answer, { ok: false, error: '調べられません' });
+  assert.equal(ports[0].closed, 1);
+  answer = ask({ type: 'usb_ports' });
+  await tick();
+  ports[1].onMessage.emit({ type: 'log', message: '読めないメッセージ: unknown variant' });
+  assert.match((await answer).error, /host を更新してください/);
+  assert.equal(ports[1].closed, 1);
+});
+
+test('つながっている機械: 10 秒答えが無ければ諦める', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let got;
+    const answer = ask({ type: 'usb_ports' }).then((r) => (got = r));
+    await tick();
+    mock.timers.tick(9_999);
+    await tick();
+    assert.equal(got, undefined);
+    mock.timers.tick(1);
+    await answer;
+    assert.equal(got.ok, false);
+    assert.equal(ports[0].closed, 1);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('つながっている機械: alc の画面以外なら host を起動しない', async () => {
+  assert.deepEqual(await ask({ type: 'usb_ports' }, 'https://example.com'), { ok: false, error: 'origin' });
   assert.equal(ports.length, 0);
 });
 
