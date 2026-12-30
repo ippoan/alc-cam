@@ -15,10 +15,11 @@
 //!                   flash_check / diag_device   (つながっている USB の端末を見る。`flash`・状態を聞く。`diag`)
 //!                   beacon / phone_tenko_status   (携帯で点呼のビーコン。`phone_tenko`。点呼の画面がつながっている間、拡張がこのためだけに起動する)
 //!                   windows_log_read   (Windows の System ログの USB・電源などの行。`win_log`。拡張がこのためだけに起動する)
+//!                   usb_ports   (つながっている COM ポートと USB の機械。`usb_ports`。拡張がこのためだけに起動する)
 //!   拡張 ◀─stdout── ready / sdp_offer / camera / peer / log / update / restart
 //!                   idis_days / idis_hours / idis_progress / idis_done / idis_error / legacy_alc_files / legacy_alc_picked /
 //!                   legacy_alc_error / print_done / print_error / printer_info / diag_done / flash_devices / flash_progress / flash_done / flash_error / heard / state / phone_tenko_status /
-//!                   windows_log / windows_log_error
+//!                   windows_log / windows_log_error / usb_ports / usb_ports_error
 //!
 //! 首振りは映像と同じ PeerConnection のデータチャネル `ptz` で見る側から直接届き、カメラの管理画面 (HTTP) へ送る
 //! (`ptz`。拡張は関わらない)。
@@ -82,6 +83,8 @@ mod remote;
 mod stun;
 mod talk;
 mod update;
+// つながっている機械の一覧 (0.5.34〜)。使うのは Windows 7 の PC なので、どの向けにも入れる
+mod usb_ports;
 // Windows のログ (0.5.33〜)。使うのは Windows 7 の PC なので、どの向けにも入れる
 mod win_log;
 
@@ -340,6 +343,13 @@ fn main() {
                 let tx = print_tx.clone();
                 thread::spawn(move || {
                     let _ = tx.send(win_log::answer(id, from_ms, to_ms));
+                });
+            }
+            Some(Ok(In::UsbPorts { id })) => {
+                printing += 1;
+                let tx = print_tx.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(usb_ports::answer(id));
                 });
             }
             Some(Ok(In::Beacon { value, until_ms })) => {
